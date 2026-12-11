@@ -1,0 +1,331 @@
+"""Pipeline inferensi untuk Model Utama (Top-3) dan Model Pembanding (Top-1)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+from PIL import Image
+
+from src.config import (
+    CLASS_DISPLAY_NAMES,
+    CLASS_NAMES,
+    IMAGE_SIZE,
+    IMAGENET_MEAN,
+    IMAGENET_STD,
+    MODE_IMAGE_ONLY,
+    USE_DUMMY_MODEL,
+)
+from src.model_registry import (
+    DummyModelHandle,
+    ModelSpec,
+    get_comparison_model_keys,
+    get_model_spec,
+    get_primary_model_key,
+    load_model,
+    load_s4_metadata_config,
+)
+
+
+@dataclass(frozen=True)
+class ClassPrediction:
+    """Satu entri prediksi kelas beserta skor probabilitas (0.0–1.0)."""
+
+    class_name: str
+    display_name: str
+    probability: float
+
+
+@dataclass(frozen=True)
+class ModelPredictionResult:
+    """Hasil inferensi lengkap untuk satu skenario model."""
+
+    spec: ModelSpec
+    available: bool
+    is_dummy: bool
+    top_predictions: List[ClassPrediction]
+    all_probabilities: Dict[str, float]
+    unavailable_reason: Optional[str] = None
+
+    @property
+    def top1(self) -> Optional[ClassPrediction]:
+        return self.top_predictions[0] if self.top_predictions else None
+
+
+@dataclass(frozen=True)
+class InferenceBundle:
+    """Bundel hasil inferensi untuk seluruh panel output aplikasi."""
+
+    mode: str
+    metadata_used: Optional[Dict[str, Any]]
+    is_dummy: bool
+    primary: ModelPredictionResult
+    comparisons: List[ModelPredictionResult]
+
+
+def compute_image_signature(image: Image.Image) -> str:
+    """Menghasilkan hash SHA-256 deterministik dari konten piksel citra RGB."""
+    normalized = image.convert("RGB").resize((128, 128), Image.Resampling.BILINEAR)
+    return hashlib.sha256(normalized.tobytes()).hexdigest()
+
+
+def _derive_seed(*parts: str) -> int:
+    """Menghasilkan seed integer 32-bit deterministik dari kumpulan string."""
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], byteorder="big", signed=False)
+
+
+def preprocess_image(image: Image.Image, normalize_imagenet: bool = True) -> np.ndarray:
+    """Preprocessing citra sesuai notebook S1–S4 (Resize 256x256, ToTensor, opsional Normalize)."""
+    rgb_img = image.convert("RGB").resize(IMAGE_SIZE, Image.Resampling.BILINEAR)
+    arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
+    if normalize_imagenet:
+        mean = np.asarray(IMAGENET_MEAN, dtype=np.float32)
+        std = np.asarray(IMAGENET_STD, dtype=np.float32)
+        arr = (arr - mean) / std
+    chw = np.transpose(arr, (2, 0, 1))
+    return np.expand_dims(chw, axis=0)
+
+
+def encode_metadata(metadata: Optional[Dict[str, Any]]) -> np.ndarray:
+    """Mengubah metadata varietas & umur menjadi vektor 12-dim sesuai S4b_fusi_effnet_resep_S3.ipynb.
+
+    Urutan fitur: [10 one-hot varietas terurut alfabetis, z-score age, missing_flag].
+    """
+    cfg = load_s4_metadata_config()
+    varieties: List[str] = list(cfg["varieties"])
+    age_mean: float = float(cfg["age_mean"])
+    age_std: float = max(1e-6, float(cfg["age_std"]))
+    n_meta = len(varieties) + 2
+
+    if metadata is None:
+        vec = np.zeros(n_meta, dtype=np.float32)
+        vec[-1] = 1.0  # missing_flag = 1
+        return vec
+
+    variety = str(metadata.get("variety", ""))
+    age = float(metadata.get("age", age_mean))
+
+    one_hot = np.zeros(len(varieties), dtype=np.float32)
+    if variety in varieties:
+        one_hot[varieties.index(variety)] = 1.0
+
+    age_z = np.array([(age - age_mean) / age_std], dtype=np.float32)
+    missing_flag = np.array([0.0], dtype=np.float32)
+    return np.concatenate([one_hot, age_z, missing_flag], axis=0)
+
+
+def _predict_dummy_probabilities(
+    spec: ModelSpec,
+    image_signature: str,
+    metadata: Optional[Dict[str, Any]],
+) -> np.ndarray:
+    """Menghasilkan distribusi probabilitas 10 kelas deterministik dan realistis."""
+    num_classes = len(CLASS_NAMES)
+    meta_str = (
+        json.dumps(metadata, sort_keys=True)
+        if (spec.requires_metadata and metadata is not None)
+        else "image_only"
+    )
+
+    base_rng = np.random.default_rng(_derive_seed("consensus", image_signature))
+    consensus_order = base_rng.permutation(num_classes)
+    primary_class_idx = int(consensus_order[0])
+    secondary_class_idx = int(consensus_order[1])
+
+    model_rng = np.random.default_rng(
+        _derive_seed("model", spec.key, image_signature, meta_str)
+    )
+
+    confidence_bounds = {
+        "S1": (0.65, 0.84),
+        "S2": (0.70, 0.88),
+        "S3": (0.76, 0.92),
+        "S4": (0.78, 0.93),
+        "S5": (0.80, 0.94),
+    }
+    low, high = confidence_bounds.get(spec.key, (0.68, 0.90))
+
+    chosen_top1_idx = primary_class_idx
+    if spec.key == "S1" and model_rng.random() < 0.25:
+        chosen_top1_idx = secondary_class_idx
+    elif spec.key == "S2" and model_rng.random() < 0.12:
+        chosen_top1_idx = secondary_class_idx
+
+    top1_prob = float(model_rng.uniform(low, high))
+
+    if spec.requires_metadata and metadata is not None:
+        meta_rng = np.random.default_rng(_derive_seed("meta_shift", spec.key, meta_str))
+        top1_prob = float(np.clip(top1_prob + meta_rng.uniform(-0.03, 0.03), 0.65, 0.94))
+
+    remaining_mass = 1.0 - top1_prob
+    other_indices = [idx for idx in range(num_classes) if idx != chosen_top1_idx]
+    model_rng.shuffle(other_indices)
+
+    raw_weights = np.array(
+        [
+            model_rng.uniform(4.5, 8.0),
+            model_rng.uniform(2.0, 4.0),
+            *[model_rng.uniform(0.15, 0.9) for _ in range(len(other_indices) - 2)],
+        ],
+        dtype=np.float64,
+    )
+    other_probs = (raw_weights / raw_weights.sum()) * remaining_mass
+
+    probs = np.zeros(num_classes, dtype=np.float64)
+    probs[chosen_top1_idx] = top1_prob
+    for idx, prob in zip(other_indices, other_probs):
+        probs[idx] = prob
+
+    return probs / probs.sum()
+
+
+def _predict_real_probabilities(
+    model_obj: Any,
+    spec: ModelSpec,
+    image: Image.Image,
+    metadata: Optional[Dict[str, Any]],
+) -> np.ndarray:
+    """Menjalankan inferensi model asli PyTorch (S1–S4) atau Joblib (S5)."""
+    if spec.model_type == "pytorch":
+        import torch
+
+        x_np = preprocess_image(image, normalize_imagenet=spec.normalize_imagenet)
+        x_tensor = torch.from_numpy(x_np)
+
+        with torch.no_grad():
+            if spec.key == "S4":
+                m_np = encode_metadata(metadata)
+                m_tensor = torch.from_numpy(m_np).unsqueeze(0)
+                logits = model_obj(x_tensor, m_tensor)
+            else:
+                logits = model_obj(x_tensor)
+            probs = torch.softmax(logits, dim=1).squeeze(0).cpu().numpy().astype(np.float64)
+
+        probs = np.clip(probs, 0.0, 1.0)
+        return probs / probs.sum()
+
+    # TODO: PLUG REAL MODEL HERE saat S5 (s5_meta.joblib) tersedia
+    # Gabungkan probabilitas base models (S1–S4) + fitur metadata lalu panggil
+    # model_obj.predict_proba(meta_features)[0].
+    raise NotImplementedError(
+        f"Inferensi model joblib untuk {spec.display_name} belum terhubung. "
+        "Lengkapi pipeline meta-learner saat file s5_meta.joblib tersedia."
+    )
+
+
+def _format_prediction_result(
+    spec: ModelSpec,
+    probs: np.ndarray,
+    top_k: int,
+    is_dummy: bool,
+) -> ModelPredictionResult:
+    """Menyusun probabilitas mentah menjadi objek ModelPredictionResult terurut."""
+    sorted_indices = np.argsort(probs)[::-1]
+    top_predictions = [
+        ClassPrediction(
+            class_name=CLASS_NAMES[int(idx)],
+            display_name=CLASS_DISPLAY_NAMES[CLASS_NAMES[int(idx)]],
+            probability=float(probs[int(idx)]),
+        )
+        for idx in sorted_indices[:top_k]
+    ]
+    all_probabilities = {
+        CLASS_NAMES[i]: float(probs[i]) for i in range(len(CLASS_NAMES))
+    }
+    return ModelPredictionResult(
+        spec=spec,
+        available=True,
+        is_dummy=is_dummy,
+        top_predictions=top_predictions,
+        all_probabilities=all_probabilities,
+    )
+
+
+def predict_single_model(
+    model_key: str,
+    image: Image.Image,
+    metadata: Optional[Dict[str, Any]] = None,
+    top_k: int = 3,
+    use_dummy: bool = USE_DUMMY_MODEL,
+    image_signature: Optional[str] = None,
+) -> ModelPredictionResult:
+    """Menjalankan prediksi untuk satu skenario model."""
+    spec = get_model_spec(model_key)
+
+    if spec.requires_metadata and metadata is None:
+        return ModelPredictionResult(
+            spec=spec,
+            available=False,
+            is_dummy=use_dummy,
+            top_predictions=[],
+            all_probabilities={},
+            unavailable_reason="Membutuhkan mode Citra + metadata",
+        )
+
+    model_obj = load_model(model_key, use_dummy=use_dummy)
+    is_dummy_runtime = use_dummy or isinstance(model_obj, DummyModelHandle)
+
+    if is_dummy_runtime:
+        sig = image_signature or compute_image_signature(image)
+        probs = _predict_dummy_probabilities(spec, sig, metadata)
+    else:
+        probs = _predict_real_probabilities(model_obj, spec, image, metadata)
+
+    return _format_prediction_result(
+        spec=spec,
+        probs=probs,
+        top_k=top_k,
+        is_dummy=is_dummy_runtime,
+    )
+
+
+def run_inference_pipeline(
+    image: Image.Image,
+    mode: str,
+    metadata: Optional[Dict[str, Any]] = None,
+    use_dummy: bool = USE_DUMMY_MODEL,
+) -> InferenceBundle:
+    """Menjalankan inferensi penuh: Model Utama (Top-3) & Model Pembanding (Top-1).
+
+    Jika mode == 'Citra', metadata secara tegas diabaikan (diset None).
+    """
+    effective_metadata: Optional[Dict[str, Any]] = (
+        None if mode == MODE_IMAGE_ONLY else metadata
+    )
+
+    image_sig = compute_image_signature(image)
+    primary_key = get_primary_model_key(mode)
+    comparison_keys = get_comparison_model_keys(primary_key)
+
+    primary_result = predict_single_model(
+        model_key=primary_key,
+        image=image,
+        metadata=effective_metadata,
+        top_k=3,
+        use_dummy=use_dummy,
+        image_signature=image_sig,
+    )
+
+    comparison_results = [
+        predict_single_model(
+            model_key=comp_key,
+            image=image,
+            metadata=effective_metadata,
+            top_k=1,
+            use_dummy=use_dummy,
+            image_signature=image_sig,
+        )
+        for comp_key in comparison_keys
+    ]
+
+    return InferenceBundle(
+        mode=mode,
+        metadata_used=effective_metadata,
+        is_dummy=primary_result.is_dummy,
+        primary=primary_result,
+        comparisons=comparison_results,
+    )

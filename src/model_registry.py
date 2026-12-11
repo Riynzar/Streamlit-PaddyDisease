@@ -1,0 +1,274 @@
+"""Registry modular untuk skenario model S1–S5 beserta loader cached (@st.cache_resource)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import joblib
+import streamlit as st
+
+from src.config import (
+    CLASS_NAMES,
+    MODE_IMAGE_METADATA,
+    MODE_IMAGE_ONLY,
+    MODELS_DIR,
+    PROJECT_ROOT,
+    USE_DUMMY_MODEL,
+    VARIETIES,
+)
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Metadata deskriptif untuk setiap skenario model Paddy Doctor."""
+
+    key: str
+    name: str
+    weight_filename: str
+    requires_metadata: bool
+    model_type: str  # "pytorch" | "joblib"
+    description: str
+    normalize_imagenet: bool = True
+    supports_gradcam: bool = False
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.key} — {self.name}"
+
+    @property
+    def weight_path(self) -> Path:
+        return MODELS_DIR / self.weight_filename
+
+
+@dataclass
+class DummyModelHandle:
+    """Placeholder ringan saat USE_DUMMY_MODEL=True atau bobot skenario belum tersedia."""
+
+    spec: ModelSpec
+    is_dummy: bool = True
+
+
+# Registry utama 5 skenario proyek Paddy Doctor (mudah ditambah atau dikurangi)
+MODEL_REGISTRY: Dict[str, ModelSpec] = {
+    "S1": ModelSpec(
+        key="S1",
+        name="CNN Baseline",
+        weight_filename="s1_best.pt",
+        requires_metadata=False,
+        model_type="pytorch",
+        description="Arsitektur CNN dasar dari nol menggunakan input citra daun (skala 0..1).",
+        normalize_imagenet=False,
+        supports_gradcam=True,
+    ),
+    "S2": ModelSpec(
+        key="S2",
+        name="ResNet-50",
+        weight_filename="s2_best.pt",
+        requires_metadata=False,
+        model_type="pytorch",
+        description="Transfer learning ResNet-50 (Model Utama Citra sementara & sumber Grad-CAM).",
+        normalize_imagenet=True,
+        supports_gradcam=True,
+    ),
+    "S3": ModelSpec(
+        key="S3",
+        name="EfficientNet-B0",
+        weight_filename="s3_best.pt",
+        requires_metadata=False,
+        model_type="pytorch",
+        description="Transfer learning EfficientNet-B0 menggunakan input citra daun.",
+        normalize_imagenet=True,
+        supports_gradcam=True,
+    ),
+    "S4": ModelSpec(
+        key="S4",
+        name="Fusi Multimodal",
+        weight_filename="s4_best.pt",
+        requires_metadata=True,
+        model_type="pytorch",
+        description="Fusi fitur citra EfficientNet-B0 dengan metadata varietas dan umur tanaman.",
+        normalize_imagenet=True,
+        supports_gradcam=True,
+    ),
+    "S5": ModelSpec(
+        key="S5",
+        name="Ensemble Heterogen",
+        weight_filename="s5_meta.joblib",
+        requires_metadata=True,
+        model_type="joblib",
+        description="Meta-learner ensemble heterogen berbasis citra dan metadata (Model Utama Multimodal).",
+        normalize_imagenet=True,
+        supports_gradcam=False,
+    ),
+}
+
+# Model Utama default berdasarkan Mode Prediksi
+# - Mode "Citra": sementara memakai S2 (ResNet-50)
+# - Mode "Citra + metadata": S5 (otomatis memakai S4 terlebih dahulu selama s5_meta.joblib belum tersedia)
+DEFAULT_PRIMARY_MODEL: Dict[str, str] = {
+    MODE_IMAGE_ONLY: "S3",
+    MODE_IMAGE_METADATA: "S5",
+}
+
+# Model sumber utama untuk visualisasi Grad-CAM (mengikuti Model Utama citra saat ini: S2)
+GRADCAM_MODEL_KEY: str = "S3"
+
+
+def get_model_spec(model_key: str) -> ModelSpec:
+    """Mengambil spesifikasi skenario berdasarkan kunci (mis. 'S3')."""
+    if model_key not in MODEL_REGISTRY:
+        raise KeyError(f"Skenario model '{model_key}' tidak ditemukan di MODEL_REGISTRY.")
+    return MODEL_REGISTRY[model_key]
+
+
+def get_primary_model_key(mode: str) -> str:
+    """Menentukan Model Utama berdasarkan mode prediksi aktif."""
+    if mode == MODE_IMAGE_METADATA and (not USE_DUMMY_MODEL):
+        if has_real_weight("S5"):
+            return "S5"
+        if has_real_weight("S4"):
+            return "S4"
+    return DEFAULT_PRIMARY_MODEL.get(mode, "S2")
+
+
+def get_comparison_model_keys(primary_key: str) -> List[str]:
+    """Mengembalikan daftar kunci model pembanding selain Model Utama."""
+    return [key for key in MODEL_REGISTRY if key != primary_key]
+
+
+def load_s4_metadata_config() -> Dict[str, Any]:
+    """Membaca konfigurasi preprocessing tabular S4 (varieties alfabetis, age_mean, age_std, fusion)."""
+    manifest_path = MODELS_DIR / "model_manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if "s4" in manifest:
+                return manifest["s4"]
+        except Exception:
+            pass
+
+    tab_path = PROJECT_ROOT / "paddy-work" / "tabular_preprocess.json"
+    if tab_path.exists():
+        try:
+            tab = json.loads(tab_path.read_text(encoding="utf-8"))
+            return {
+                "fusion": None,
+                "varieties": tab["varieties"],
+                "age_mean": float(tab["age_mean"]),
+                "age_std": float(tab["age_std"]),
+                "n_meta": len(tab["varieties"]) + 2,
+            }
+        except Exception:
+            pass
+
+    sorted_vars = sorted(VARIETIES)
+    return {
+        "fusion": None,
+        "varieties": sorted_vars,
+        "age_mean": 64.08,
+        "age_std": 8.95,
+        "n_meta": len(sorted_vars) + 2,
+    }
+
+
+def _load_real_pytorch_model(spec: ModelSpec) -> Any:
+    """Memuat bobot PyTorch (.pt) pada CPU menggunakan arsitektur persis notebook S1–S4."""
+    import torch
+
+    from src.architectures import (
+        EffFusion,
+        build_s1_cnn,
+        build_s2_resnet50,
+        build_s3_efficientnet_b0,
+    )
+
+    raw_ckpt = torch.load(spec.weight_path, map_location="cpu", weights_only=True)
+    state_dict = (
+        raw_ckpt["model_state_dict"]
+        if isinstance(raw_ckpt, dict) and "model_state_dict" in raw_ckpt
+        else raw_ckpt
+    )
+
+    num_classes = len(CLASS_NAMES)
+    if spec.key == "S1":
+        model = build_s1_cnn(num_classes=num_classes)
+    elif spec.key == "S2":
+        model = build_s2_resnet50(num_classes=num_classes, pretrained=False, dropout=0.3)
+    elif spec.key == "S3":
+        model = build_s3_efficientnet_b0(num_classes=num_classes, pretrained=False, dropout=0.3)
+    elif spec.key == "S4":
+        s4_cfg = load_s4_metadata_config()
+        fusion = s4_cfg.get("fusion")
+        if fusion not in {"concat", "gated", "none"}:
+            # Deteksi otomatis tipe fusi langsung dari kunci state_dict
+            fusion = "gated" if any(k.startswith("gate.") for k in state_dict) else "concat"
+        n_meta = int(s4_cfg.get("n_meta", len(VARIETIES) + 2))
+        model = EffFusion(fusion=fusion, n_meta=n_meta, n_cls=num_classes, pretrained=False)
+    else:
+        raise ValueError(f"Arsitektur PyTorch belum didefinisikan untuk {spec.key}")
+
+    model.load_state_dict(state_dict)
+    model.eval()
+    return model
+
+
+def _load_real_joblib_model(spec: ModelSpec) -> Any:
+    """Memuat model meta-learner berbasis scikit-learn/joblib (.joblib) untuk S5."""
+    # TODO: PLUG REAL MODEL HERE saat S5 (s5_meta.joblib) tersedia
+    return joblib.load(spec.weight_path)
+
+
+def has_real_weight(model_key: str) -> bool:
+    """Mengecek apakah file bobot asli untuk skenario tertentu sudah tersedia di models/."""
+    return get_model_spec(model_key).weight_path.exists()
+
+
+@st.cache_resource(show_spinner=False)
+def _load_model_cached(model_key: str, use_dummy: bool, weight_mtime: float) -> Any:
+    """Internal cached loader yang otomatis memuat ulang jika file bobot berubah di disk."""
+    _ = weight_mtime
+    spec = get_model_spec(model_key)
+
+    if use_dummy or not spec.weight_path.exists():
+        return DummyModelHandle(spec=spec, is_dummy=True)
+
+    if spec.model_type == "pytorch":
+        return _load_real_pytorch_model(spec)
+    if spec.model_type == "joblib":
+        return _load_real_joblib_model(spec)
+
+    raise ValueError(f"Tipe model tidak dikenali untuk {model_key}: {spec.model_type}")
+
+
+def load_model(model_key: str, use_dummy: bool = USE_DUMMY_MODEL) -> Any:
+    """Memuat satu model berdasarkan model_key dengan caching @st.cache_resource.
+
+    - Jika use_dummy=True: selalu mengembalikan DummyModelHandle.
+    - Jika use_dummy=False: memuat bobot asli apabila file .pt/.joblib ada di models/,
+      dan fallback aman ke DummyModelHandle untuk skenario yang bobotnya belum diunduh.
+    """
+    spec = get_model_spec(model_key)
+    weight_mtime: float = spec.weight_path.stat().st_mtime if spec.weight_path.exists() else -1.0
+    return _load_model_cached(model_key=model_key, use_dummy=use_dummy, weight_mtime=weight_mtime)
+
+
+@st.cache_resource(show_spinner=False)
+def load_all_models(use_dummy: bool = USE_DUMMY_MODEL) -> Dict[str, Any]:
+    """Memuat seluruh model terdaftar (S1–S5) secara cached."""
+    return {
+        model_key: load_model(model_key, use_dummy=use_dummy)
+        for model_key in MODEL_REGISTRY
+    }
+
+
+def get_preferred_gradcam_model_key(use_dummy: bool = USE_DUMMY_MODEL) -> Optional[str]:
+    """Memilih model CNN asli terbaik yang tersedia untuk Grad-CAM (prioritas S2 -> S3 -> S1)."""
+    if use_dummy:
+        return None
+    for key in (GRADCAM_MODEL_KEY, "S3", "S2", "S1"):
+        if has_real_weight(key):
+            return key
+    return None

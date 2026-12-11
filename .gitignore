@@ -1,0 +1,48 @@
+# ===== Virtual Environment =====
+.venv/
+venv/
+env/
+
+# ===== Python Cache & Build =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ===== Jupyter / Notebook Checkpoints =====
+.ipynb_checkpoints/
+
+# ===== Bobot Model & Arsip Besar (di luar batas ukuran GitHub 100 MB) =====
+models/*.pt
+models/*.pth
+models/*.ckpt
+models/*.joblib
+models/*.pkl
+models/*.onnx
+models/*.zip
+*.pt
+*.pth
+*.joblib
+
+# ===== Artefak Training Lokal & Dataset =====
+paddy-work/
+dataset/
+paddy-disease-classification/
+*.zip
+*.npy
+
+# ===== Secrets & Environment Lokal =====
+.env
+.env.*
+.streamlit/secrets.toml
+
+# ===== Logs, OS & IDE =====
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
