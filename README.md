@@ -1,3 +1,13 @@
+---
+title: Paddy Doctor
+emoji: 🌾
+colorFrom: green
+colorTo: yellow
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # 🌾 Paddy Doctor — Klasifikasi Penyakit Daun Padi (Streamlit)
 
 Aplikasi web berbasis **Streamlit** untuk mengklasifikasikan **10 kelas penyakit daun padi** dari dataset *Paddy Doctor*, dilengkapi visualisasi **Grad-CAM**, kotak informasi agronomis (gejala khas & saran penanganan awal), dukungan mode **Citra** maupun **Citra + metadata** (varietas & umur tanaman), serta perbandingan prediksi lintas 5 skenario model (**S1–S5**).
@@ -41,11 +51,11 @@ Streamlit-PaddyDisease/
 ├── models/
 │   ├── README.md                   # Panduan penempatan file bobot model S1–S5 (.pt / .joblib)
 │   ├── model_manifest.json         # Metadata preprocessing S4 (varieties, age_mean/std, fusion=gated)
-│   ├── s1_best.pt                  # [Gitignored: 221.6 MiB > batas 100 MB GitHub; pakai Git LFS jika ingin push]
-│   ├── s2_best.pt                  # Bobot PyTorch S2 — ResNet-50 (90.0 MiB, siap deploy)
-│   ├── s3_best.pt                  # Bobot PyTorch S3 — EfficientNet-B0 (15.6 MiB, siap deploy)
-│   ├── s4_best.pt                  # Bobot PyTorch S4 — Fusi Multimodal Gated (22.5 MiB, siap deploy)
-│   └── s5_meta.joblib              # [Menyusul] Bobot Meta-Learner S5 — Ensemble Heterogen
+│   ├── s1_best.pt                  # Bobot PyTorch S1 — CNN Baseline (Git LFS, 221.6 MiB)
+│   ├── s2_best.pt                  # Bobot PyTorch S2 — ResNet-50 (Git LFS, 90.0 MiB)
+│   ├── s3_best.pt                  # Bobot PyTorch S3 — EfficientNet-B0 (Git LFS, 15.6 MiB)
+│   ├── s4_best.pt                  # Bobot PyTorch S4 — Fusi Multimodal Gated (Git LFS, 22.5 MiB)
+│   └── s5_meta.joblib              # [Menyusul] Bobot Meta-Learner S5 — Ensemble Heterogen (Git LFS)
 ├── notebooks/
 │   ├── README.md                   # Keterangan notebook referensi eksperimen
 │   ├── baseline.ipynb              # Eksperimen baseline CNN mentah
@@ -63,10 +73,13 @@ Streamlit-PaddyDisease/
 │   ├── inference.py                # Pipeline preprocessing citra/metadata & inferensi Top-3 / Top-1
 │   └── gradcam_utils.py            # Generator Grad-CAM asli (PyTorch hook) & fallback heatmap sintetis
 ├── app.py                          # Entry point utama web app Streamlit (UI + Custom CSS)
+├── Dockerfile                      # Image Docker ringan (PyTorch CPU + Streamlit port 7860) untuk Hugging Face Spaces
+├── .dockerignore                   # Pengecualian file non-runtime saat build Docker
+├── .gitattributes                  # Aturan Git LFS untuk bobot model (*.pt, *.pth, *.joblib)
 ├── train_s1_to_s4.py               # Script runner training lokal GPU (CUDA) untuk S1–S4
 ├── requirements.txt                # Daftar dependensi Python
-├── .gitignore                      # Pengecualian .venv, bobot .pt/.joblib, dataset, dan artefak training
-└── README.md                       # Dokumentasi utama proyek ini
+├── .gitignore                      # Pengecualian .venv, dataset mentah, dan artefak training lokal
+└── README.md                       # Dokumentasi utama proyek & konfigurasi YAML Hugging Face Spaces
 ```
 
 ---
@@ -98,10 +111,31 @@ pip install -r requirements.txt
 > **Catatan GPU (Opsional):** Untuk inferensi di web app, `torch` CPU sudah sangat cepat (~35–133 ms/gambar). Jika ingin melatih model secara lokal dengan GPU NVIDIA CUDA, instal PyTorch sesuai versi CUDA Anda dari [pytorch.org](https://pytorch.org/get-started/locally/).
 
 ### 3. Bobot Model untuk Deploy (`models/`)
-- File penting untuk deploy (`app.py`, `src/`, `.streamlit/config.toml`, `requirements.txt`, `models/model_manifest.json`, `models/s2_best.pt`, `models/s3_best.pt`, `models/s4_best.pt`, serta nanti `models/s5_meta.joblib`) **tidak di-ignore** sehingga siap langsung ikut ter-deploy (mis. di Streamlit Community Cloud / Hugging Face Spaces).
-- Hanya `models/s1_best.pt` (**221,6 MiB**) yang di-ignore secara default karena melebihi batas keras GitHub **100 MB** per file tanpa Git LFS. Jika ingin menyertakan `s1_best.pt` juga ke GitHub/Hugging Face Spaces, aktifkan Git LFS (`git lfs install` → `git lfs track "models/*.pt"`) lalu hapus baris `models/s1_best.pt` di `.gitignore`.
+- Seluruh file bobot (`s1_best.pt`, `s2_best.pt`, `s3_best.pt`, `s4_best.pt`, serta nanti `s5_meta.joblib`) dikelola otomatis melalui **Git LFS** (`.gitattributes`), sehingga semuanya siap langsung di-deploy bersama `models/model_manifest.json` tanpa kena batas ukuran file 100 MB.
 - Jika suatu bobot belum ada di `models/`, aplikasi tetap berjalan lancar tanpa error (otomatis fallback ke mode *Dummy* hanya untuk skenario tersebut).
 - Untuk melatih ulang & mengekspor bobot S2–S4 di Google Colab (GPU L4), jalankan [notebooks/Colab_Train_Export_S2_to_S4.ipynb](notebooks/Colab_Train_Export_S2_to_S4.ipynb).
+
+---
+
+## Cara Deploy ke Hugging Face Spaces (Gratis — 16 GB RAM CPU)
+
+Repository ini sudah dilengkapi `Dockerfile`, `.dockerignore`, `.gitattributes` (Git LFS), dan YAML header Hugging Face Spaces di bagian atas `README.md`.
+
+1. Buat akun/login di [huggingface.co](https://huggingface.co) → klik **+ New Space**.
+2. Isi nama Space (mis. `paddy-doctor`), pilih **SDK: Docker** (Blank), hardware **CPU basic (16 GB RAM — Free)** → klik **Create Space**.
+3. Buat Access Token bertipe **Write** di [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens).
+4. Push folder proyek ini dari PowerShell (gunakan token sebagai password saat diminta):
+   ```powershell
+   cd "c:\ntar dipindah\KULIAH\damin\fp\Streamlit-PaddyDisease"
+   git init
+   git lfs install
+   git add .
+   git commit -m "Deploy Paddy Doctor (S1-S4 real weights + Grad-CAM)"
+   git branch -M main
+   git remote add space https://huggingface.co/spaces/<USERNAME-HF>/<NAMA-SPACE>
+   git push -u space main
+   ```
+5. Tunggu build Docker selesai (~2–3 menit). Aplikasi langsung online di `https://huggingface.co/spaces/<USERNAME-HF>/<NAMA-SPACE>` dan bisa diakses dari HP maupun laptop mana saja!
 
 ### 4. Jalankan Aplikasi Streamlit
 

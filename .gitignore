@@ -15,12 +15,9 @@ __pycache__/
 # ===== Jupyter Checkpoints =====
 .ipynb_checkpoints/
 
-# ===== Bobot > 100 MB (batas keras GitHub non-LFS) =====
-# s2_best.pt (90 MiB), s3_best.pt (15.6 MiB), s4_best.pt (22.5 MiB),
-# model_manifest.json, dan s5_meta.joblib TIDAK di-ignore agar siap langsung deploy.
-# Hanya s1_best.pt (221.6 MiB) yang di-ignore karena melebihi batas 100 MB GitHub.
-# Jika Anda memakai Git LFS (git lfs track "models/*.pt"), hapus baris di bawah ini:
-models/s1_best.pt
+# ===== Arsip sementara di models/ =====
+# Bobot .pt dan .joblib TIDAK di-ignore karena dikelola via Git LFS (.gitattributes)
+# sehingga seluruh S1–S5 siap langsung di-deploy ke Hugging Face Spaces.
 models/*.zip
 
 # ===== Artefak Training Lokal & Dataset Mentah =====
