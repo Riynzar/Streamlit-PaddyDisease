@@ -40,12 +40,12 @@ Streamlit-PaddyDisease/
 │   └── config.toml                 # Konfigurasi tema dasar Streamlit & batas ukuran upload
 ├── models/
 │   ├── README.md                   # Panduan penempatan file bobot model S1–S5 (.pt / .joblib)
-│   ├── s1_best.pt                  # [Gitignored] Bobot PyTorch S1 — CNN Baseline
-│   ├── s2_best.pt                  # [Gitignored] Bobot PyTorch S2 — ResNet-50
-│   ├── s3_best.pt                  # [Gitignored] Bobot PyTorch S3 — EfficientNet-B0
-│   ├── s4_best.pt                  # [Gitignored] Bobot PyTorch S4 — Fusi Multimodal (EffFusion)
-│   ├── s5_meta.joblib              # [Gitignored, opsional] Bobot Meta-Learner S5 — Ensemble Heterogen
-│   └── model_manifest.json         # [Opsional] Metadata preprocessing S4 (varieties, age_mean/std, fusion)
+│   ├── model_manifest.json         # Metadata preprocessing S4 (varieties, age_mean/std, fusion=gated)
+│   ├── s1_best.pt                  # [Gitignored: 221.6 MiB > batas 100 MB GitHub; pakai Git LFS jika ingin push]
+│   ├── s2_best.pt                  # Bobot PyTorch S2 — ResNet-50 (90.0 MiB, siap deploy)
+│   ├── s3_best.pt                  # Bobot PyTorch S3 — EfficientNet-B0 (15.6 MiB, siap deploy)
+│   ├── s4_best.pt                  # Bobot PyTorch S4 — Fusi Multimodal Gated (22.5 MiB, siap deploy)
+│   └── s5_meta.joblib              # [Menyusul] Bobot Meta-Learner S5 — Ensemble Heterogen
 ├── notebooks/
 │   ├── README.md                   # Keterangan notebook referensi eksperimen
 │   ├── baseline.ipynb              # Eksperimen baseline CNN mentah
@@ -97,12 +97,11 @@ pip install -r requirements.txt
 
 > **Catatan GPU (Opsional):** Untuk inferensi di web app, `torch` CPU sudah sangat cepat (~35–133 ms/gambar). Jika ingin melatih model secara lokal dengan GPU NVIDIA CUDA, instal PyTorch sesuai versi CUDA Anda dari [pytorch.org](https://pytorch.org/get-started/locally/).
 
-### 3. Pasang Bobot Model (Opsional — Otomatis Aktif Jika Ada)
-Karena ukuran file bobot `.pt` melebihi batas file standar GitHub, file bobot tidak diikutkan ke repository (di-ignore oleh `.gitignore`):
-- Letakkan file bobot hasil training (`s1_best.pt`, `s2_best.pt`, `s3_best.pt`, `s4_best.pt`, dan opsional `model_manifest.json` / `s5_meta.joblib`) ke dalam folder `models/`.
-- Untuk melatih & mengekspor bobot S2–S4 dengan cepat (~15–20 menit), jalankan [notebooks/Colab_Train_Export_S2_to_S4.ipynb](notebooks/Colab_Train_Export_S2_to_S4.ipynb) di Google Colab (GPU L4), lalu ekstrak `paddy_models_s2_s4.zip` ke folder `models/`.
-- Jika folder `models/` masih kosong, aplikasi **tetap bisa langsung dijalankan** menggunakan mode *Dummy/Placeholder* deterministik.
-- Untuk memaksa seluruh model berjalan dalam mode Dummy meski file `.pt` ada, jalankan dengan environment variable `PADDY_USE_DUMMY_MODEL=true`.
+### 3. Bobot Model untuk Deploy (`models/`)
+- File penting untuk deploy (`app.py`, `src/`, `.streamlit/config.toml`, `requirements.txt`, `models/model_manifest.json`, `models/s2_best.pt`, `models/s3_best.pt`, `models/s4_best.pt`, serta nanti `models/s5_meta.joblib`) **tidak di-ignore** sehingga siap langsung ikut ter-deploy (mis. di Streamlit Community Cloud / Hugging Face Spaces).
+- Hanya `models/s1_best.pt` (**221,6 MiB**) yang di-ignore secara default karena melebihi batas keras GitHub **100 MB** per file tanpa Git LFS. Jika ingin menyertakan `s1_best.pt` juga ke GitHub/Hugging Face Spaces, aktifkan Git LFS (`git lfs install` → `git lfs track "models/*.pt"`) lalu hapus baris `models/s1_best.pt` di `.gitignore`.
+- Jika suatu bobot belum ada di `models/`, aplikasi tetap berjalan lancar tanpa error (otomatis fallback ke mode *Dummy* hanya untuk skenario tersebut).
+- Untuk melatih ulang & mengekspor bobot S2–S4 di Google Colab (GPU L4), jalankan [notebooks/Colab_Train_Export_S2_to_S4.ipynb](notebooks/Colab_Train_Export_S2_to_S4.ipynb).
 
 ### 4. Jalankan Aplikasi Streamlit
 

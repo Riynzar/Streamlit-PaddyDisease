@@ -1,0 +1,33 @@
+{
+  "image_size": 256,
+  "classes": [
+    "bacterial_leaf_blight",
+    "bacterial_leaf_streak",
+    "bacterial_panicle_blight",
+    "blast",
+    "brown_spot",
+    "dead_heart",
+    "downy_mildew",
+    "hispa",
+    "normal",
+    "tungro"
+  ],
+  "s4": {
+    "fusion": "gated",
+    "varieties": [
+      "ADT45",
+      "AndraPonni",
+      "AtchayaPonni",
+      "IR20",
+      "KarnatakaPonni",
+      "Onthanel",
+      "Ponni",
+      "RR",
+      "Surya",
+      "Zonal"
+    ],
+    "age_mean": 64.02148302148302,
+    "age_std": 8.973261814952078,
+    "n_meta": 12
+  }
+}

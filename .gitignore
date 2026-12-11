@@ -1,4 +1,4 @@
-# ===== Virtual Environment =====
+# ===== Virtual Environment Lokal (wajib di-ignore agar tidak ikut ke deploy Linux) =====
 .venv/
 venv/
 env/
@@ -12,27 +12,22 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# ===== Jupyter / Notebook Checkpoints =====
+# ===== Jupyter Checkpoints =====
 .ipynb_checkpoints/
 
-# ===== Bobot Model & Arsip Besar (di luar batas ukuran GitHub 100 MB) =====
-models/*.pt
-models/*.pth
-models/*.ckpt
-models/*.joblib
-models/*.pkl
-models/*.onnx
+# ===== Bobot > 100 MB (batas keras GitHub non-LFS) =====
+# s2_best.pt (90 MiB), s3_best.pt (15.6 MiB), s4_best.pt (22.5 MiB),
+# model_manifest.json, dan s5_meta.joblib TIDAK di-ignore agar siap langsung deploy.
+# Hanya s1_best.pt (221.6 MiB) yang di-ignore karena melebihi batas 100 MB GitHub.
+# Jika Anda memakai Git LFS (git lfs track "models/*.pt"), hapus baris di bawah ini:
+models/s1_best.pt
 models/*.zip
-*.pt
-*.pth
-*.joblib
 
-# ===== Artefak Training Lokal & Dataset =====
+# ===== Artefak Training Lokal & Dataset Mentah =====
 paddy-work/
 dataset/
 paddy-disease-classification/
 *.zip
-*.npy
 
 # ===== Secrets & Environment Lokal =====
 .env
