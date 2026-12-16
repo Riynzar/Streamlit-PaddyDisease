@@ -28,6 +28,7 @@ from src.model_registry import (
     get_primary_model_key,
     load_model,
     load_s4_metadata_config,
+    load_s5_ensemble_config,
     should_cache_model,
 )
 
@@ -210,13 +211,63 @@ def _predict_real_probabilities(
         probs = np.clip(probs, 0.0, 1.0)
         return probs / probs.sum()
 
-    # TODO: PLUG REAL MODEL HERE saat S5 (s5_meta.joblib) tersedia
-    # Gabungkan probabilitas base models (S1–S4) + fitur metadata lalu panggil
-    # model_obj.predict_proba(meta_features)[0].
     raise NotImplementedError(
-        f"Inferensi model joblib untuk {spec.display_name} belum terhubung. "
-        "Lengkapi pipeline meta-learner saat file s5_meta.joblib tersedia."
+        f"Inferensi untuk tipe model '{spec.model_type}' ({spec.display_name}) belum didukung."
     )
+
+
+def soft_vote(
+    member_probs: Dict[str, np.ndarray],
+    weights: Dict[str, float],
+) -> np.ndarray:
+    """Soft voting: rata-rata berbobot distribusi probabilitas softmax para anggota."""
+    if not member_probs:
+        raise ValueError("Soft voting membutuhkan minimal satu anggota.")
+    w = np.array([weights.get(key, 1.0) for key in member_probs], dtype=np.float64)
+    if w.sum() <= 0:
+        w = np.ones_like(w)
+    stacked = np.stack([member_probs[key] for key in member_probs], axis=0)
+    probs = (w[:, None] * stacked).sum(axis=0) / w.sum()
+    return probs / probs.sum()
+
+
+def _probs_from_result(result: ModelPredictionResult) -> np.ndarray:
+    return np.array([result.all_probabilities[name] for name in CLASS_NAMES], dtype=np.float64)
+
+
+def _predict_ensemble(
+    spec: ModelSpec,
+    image: Image.Image,
+    metadata: Optional[Dict[str, Any]],
+    top_k: int,
+    use_dummy: bool,
+    image_signature: str,
+    member_results: Optional[Dict[str, ModelPredictionResult]] = None,
+) -> ModelPredictionResult:
+    """Prediksi S5 via soft voting atas anggota berbobot asli (S1–S4).
+
+    Hanya anggota yang memakai bobot asli yang divoting; anggota Dummy diabaikan agar
+    tidak mencemari ensemble. Jika tidak ada satu pun anggota asli, S5 jatuh ke Dummy.
+    """
+    cfg = load_s5_ensemble_config()
+    member_results = dict(member_results or {})
+
+    real_probs: Dict[str, np.ndarray] = {}
+    for key in cfg["members"]:
+        result = member_results.get(key)
+        if result is None:
+            result = predict_single_model(
+                key, image, metadata, top_k=1, use_dummy=use_dummy, image_signature=image_signature
+            )
+        if result.available and not result.is_dummy:
+            real_probs[key] = _probs_from_result(result)
+
+    if not real_probs:
+        probs = _predict_dummy_probabilities(spec, image_signature, metadata)
+        return _format_prediction_result(spec=spec, probs=probs, top_k=top_k, is_dummy=True)
+
+    probs = soft_vote(real_probs, cfg["weights"])
+    return _format_prediction_result(spec=spec, probs=probs, top_k=top_k, is_dummy=False)
 
 
 def _format_prediction_result(
@@ -254,8 +305,13 @@ def predict_single_model(
     top_k: int = 3,
     use_dummy: bool = USE_DUMMY_MODEL,
     image_signature: Optional[str] = None,
+    member_results: Optional[Dict[str, ModelPredictionResult]] = None,
 ) -> ModelPredictionResult:
-    """Menjalankan prediksi untuk satu skenario model."""
+    """Menjalankan prediksi untuk satu skenario model.
+
+    member_results (opsional, khusus ensemble): hasil anggota yang sudah dihitung agar
+    tidak menjalankan ulang model yang sama.
+    """
     spec = get_model_spec(model_key)
 
     if spec.requires_metadata and metadata is None:
@@ -266,6 +322,17 @@ def predict_single_model(
             top_predictions=[],
             all_probabilities={},
             unavailable_reason="Membutuhkan mode Citra + metadata",
+        )
+
+    if spec.is_ensemble:
+        return _predict_ensemble(
+            spec,
+            image,
+            metadata,
+            top_k=top_k,
+            use_dummy=use_dummy,
+            image_signature=image_signature or compute_image_signature(image),
+            member_results=member_results,
         )
 
     model_obj = load_model(model_key, use_dummy=use_dummy)
@@ -309,26 +376,25 @@ def run_inference_pipeline(
     primary_key = get_primary_model_key(mode)
     comparison_keys = get_comparison_model_keys(primary_key)
 
-    primary_result = predict_single_model(
-        model_key=primary_key,
-        image=image,
-        metadata=effective_metadata,
-        top_k=3,
-        use_dummy=use_dummy,
-        image_signature=image_sig,
-    )
+    # Hitung model non-ensemble terlebih dahulu (probabilitas lengkap tersimpan di
+    # all_probabilities), lalu ensemble memakai ulang hasil tersebut.
+    ordered_keys = [primary_key, *comparison_keys]
+    ordered_keys.sort(key=lambda k: get_model_spec(k).is_ensemble)
 
-    comparison_results = [
-        predict_single_model(
-            model_key=comp_key,
+    results: Dict[str, ModelPredictionResult] = {}
+    for key in ordered_keys:
+        results[key] = predict_single_model(
+            model_key=key,
             image=image,
             metadata=effective_metadata,
-            top_k=1,
+            top_k=3 if key == primary_key else 1,
             use_dummy=use_dummy,
             image_signature=image_sig,
+            member_results=results,
         )
-        for comp_key in comparison_keys
-    ]
+
+    primary_result = results[primary_key]
+    comparison_results = [results[key] for key in comparison_keys]
 
     return InferenceBundle(
         mode=mode,

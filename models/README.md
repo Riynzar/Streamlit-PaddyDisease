@@ -10,7 +10,17 @@ Letakkan file bobot model hasil pelatihan untuk skenario **S1–S5** di direktor
 | **S2** | ResNet | `s2_best.pt` | PyTorch (`state_dict` / checkpoint) | Tidak |
 | **S3** | EfficientNet-B0 *(Model Utama Citra & Grad-CAM)* | `s3_best.pt` | PyTorch (`state_dict` / checkpoint) | Tidak |
 | **S4** | Fusi Multimodal | `s4_best.pt` | PyTorch (`state_dict` / checkpoint) | Ya |
-| **S5** | Ensemble Heterogen *(Model Utama Citra + Metadata)* | `s5_meta.joblib` | Scikit-Learn / Joblib meta-learner | Ya |
+| **S5** | Ensemble Heterogen *(Model Utama Citra + Metadata)* | — (tanpa file bobot) | Soft voting S1–S4 | Ya |
+
+### Konfigurasi S5 (Soft Voting)
+
+S5 tidak membutuhkan file bobot sendiri: probabilitas softmax anggota (default S1–S4) dirata-rata berbobot.
+Atur anggota & bobot di `model_manifest.json` kunci `s5` (bobot dinormalisasi otomatis; hanya anggota berbobot asli yang ikut voting):
+
+```json
+"s5": {"method": "soft_voting", "members": ["S1", "S2", "S3", "S4"],
+       "weights": {"S1": 1.0, "S2": 1.0, "S3": 1.0, "S4": 1.0}}
+```
 
 ## Cara Beralih dari Mode Dummy ke Model Asli
 

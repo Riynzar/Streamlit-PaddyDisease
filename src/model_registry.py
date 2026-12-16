@@ -6,7 +6,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import joblib
 import streamlit as st
@@ -30,11 +30,17 @@ class ModelSpec:
     name: str
     weight_filename: str
     requires_metadata: bool
-    model_type: str  # "pytorch" | "joblib"
+    model_type: str  # "pytorch" | "joblib" | "ensemble"
     description: str
     normalize_imagenet: bool = True
     supports_gradcam: bool = False
     keep_cached: bool = True
+    # Khusus model_type="ensemble": kunci model anggota default (bisa di-override via manifest)
+    ensemble_members: Tuple[str, ...] = ()
+
+    @property
+    def is_ensemble(self) -> bool:
+        return self.model_type == "ensemble"
 
     @property
     def display_name(self) -> str:
@@ -112,19 +118,23 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
     "S5": ModelSpec(
         key="S5",
         name="Ensemble Heterogen",
-        weight_filename="s5_meta.joblib",
+        weight_filename="",  # Soft voting tidak membutuhkan file bobot sendiri
         requires_metadata=True,
-        model_type="joblib",
-        description="Meta-learner ensemble heterogen berbasis citra dan metadata (Model Utama Multimodal).",
+        model_type="ensemble",
+        description=(
+            "Ensemble heterogen soft voting: rata-rata berbobot probabilitas softmax "
+            "S1–S4 (Model Utama Multimodal)."
+        ),
         normalize_imagenet=True,
         supports_gradcam=False,
         keep_cached=True,
+        ensemble_members=("S1", "S2", "S3", "S4"),
     ),
 }
 
 # Model Utama default berdasarkan Mode Prediksi
 # - Mode "Citra": sementara memakai S2 (ResNet-50)
-# - Mode "Citra + metadata": S5 (otomatis memakai S4 terlebih dahulu selama s5_meta.joblib belum tersedia)
+# - Mode "Citra + metadata": S5 (soft voting S1–S4; fallback ke S4 bila tidak ada anggota berbobot asli)
 DEFAULT_PRIMARY_MODEL: Dict[str, str] = {
     MODE_IMAGE_ONLY: "S3",
     MODE_IMAGE_METADATA: "S5",
@@ -191,6 +201,38 @@ def load_s4_metadata_config() -> Dict[str, Any]:
     }
 
 
+def load_s5_ensemble_config() -> Dict[str, Any]:
+    """Membaca konfigurasi soft voting S5 dari model_manifest.json (kunci "s5").
+
+    Format opsional di manifest:
+        "s5": {"members": ["S1", "S2", "S3", "S4"],
+               "weights": {"S1": 1.0, "S2": 1.0, "S3": 1.0, "S4": 1.0}}
+    Bobot tidak harus berjumlah 1 (dinormalisasi saat inferensi). Default: bobot sama rata.
+    """
+    spec = MODEL_REGISTRY["S5"]
+    members: List[str] = list(spec.ensemble_members)
+    weights: Dict[str, float] = {}
+
+    manifest_path = MODELS_DIR / "model_manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            s5_cfg = manifest.get("s5", {}) or {}
+            members = list(s5_cfg.get("members", members))
+            weights = {str(k): float(v) for k, v in (s5_cfg.get("weights") or {}).items()}
+        except Exception:
+            pass
+
+    members = [
+        key for key in members
+        if key in MODEL_REGISTRY and not MODEL_REGISTRY[key].is_ensemble
+    ]
+    return {
+        "members": members,
+        "weights": {key: max(0.0, weights.get(key, 1.0)) for key in members},
+    }
+
+
 def _load_real_pytorch_model(spec: ModelSpec) -> Any:
     """Memuat bobot PyTorch (.pt) pada CPU menggunakan arsitektur persis notebook S1–S4."""
     import torch
@@ -233,14 +275,19 @@ def _load_real_pytorch_model(spec: ModelSpec) -> Any:
 
 
 def _load_real_joblib_model(spec: ModelSpec) -> Any:
-    """Memuat model meta-learner berbasis scikit-learn/joblib (.joblib) untuk S5."""
-    # TODO: PLUG REAL MODEL HERE saat S5 (s5_meta.joblib) tersedia
+    """Memuat model berbasis scikit-learn/joblib (.joblib) untuk skenario bertipe "joblib"."""
     return joblib.load(spec.weight_path)
 
 
 def has_real_weight(model_key: str) -> bool:
-    """Mengecek apakah file bobot asli untuk skenario tertentu sudah tersedia di models/."""
-    return get_model_spec(model_key).weight_path.exists()
+    """Mengecek apakah file bobot asli untuk skenario tertentu sudah tersedia di models/.
+
+    Untuk ensemble soft voting: True jika minimal satu anggotanya memiliki bobot asli.
+    """
+    spec = get_model_spec(model_key)
+    if spec.is_ensemble:
+        return any(has_real_weight(key) for key in load_s5_ensemble_config()["members"])
+    return spec.weight_path.exists()
 
 
 def _load_model_uncached(model_key: str, use_dummy: bool) -> Any:
@@ -278,6 +325,11 @@ def load_model(model_key: str, use_dummy: bool = USE_DUMMY_MODEL) -> Any:
       agar aman pada server ber-RAM ~1 GB (Streamlit Community Cloud).
     """
     spec = get_model_spec(model_key)
+    if spec.is_ensemble:
+        raise ValueError(
+            f"{spec.display_name} adalah ensemble soft voting tanpa bobot sendiri; "
+            "gunakan anggota-anggotanya (lihat load_s5_ensemble_config)."
+        )
     if should_cache_model(model_key):
         weight_mtime: float = spec.weight_path.stat().st_mtime if spec.weight_path.exists() else -1.0
         return _load_model_cached(model_key=model_key, use_dummy=use_dummy, weight_mtime=weight_mtime)
@@ -286,10 +338,11 @@ def load_model(model_key: str, use_dummy: bool = USE_DUMMY_MODEL) -> Any:
 
 @st.cache_resource(show_spinner=False)
 def load_all_models(use_dummy: bool = USE_DUMMY_MODEL) -> Dict[str, Any]:
-    """Memuat seluruh model terdaftar (S1–S5) secara cached."""
+    """Memuat seluruh model berbobot (S1–S4) secara cached. S5 dihitung dari anggotanya."""
     return {
         model_key: load_model(model_key, use_dummy=use_dummy)
-        for model_key in MODEL_REGISTRY
+        for model_key, spec in MODEL_REGISTRY.items()
+        if not spec.is_ensemble
     }
 
 
