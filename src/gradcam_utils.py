@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 from typing import Optional
 
@@ -16,7 +17,9 @@ from src.model_registry import (
     GRADCAM_MODEL_KEY,
     get_model_spec,
     get_preferred_gradcam_model_key,
+    has_real_weight,
     load_model,
+    should_cache_model,
 )
 
 
@@ -146,16 +149,19 @@ def _generate_real_gradcam(
             logits = model(x_tensor)
             cls_idx = int(logits.argmax(dim=1).item()) if target_class_idx is None else int(target_class_idx)
             logits[0, cls_idx].backward()
+
+        activations = feats["val"].detach()[0]  # (C, H, W)
+        gradients = grads["val"].detach()[0]    # (C, H, W)
+        weights = gradients.mean(dim=(1, 2), keepdim=True)
+        cam = torch.relu((weights * activations).sum(dim=0))
+        cam = cam / (cam.max() + 1e-8)
+        cam_np = cam.cpu().numpy().astype(np.float32)
     finally:
         handle.remove()
+        if not should_cache_model(model_key):
+            del model
+            gc.collect()
 
-    activations = feats["val"].detach()[0]  # (C, H, W)
-    gradients = grads["val"].detach()[0]    # (C, H, W)
-    weights = gradients.mean(dim=(1, 2), keepdim=True)
-    cam = torch.relu((weights * activations).sum(dim=0))
-    cam = cam / (cam.max() + 1e-8)
-
-    cam_np = cam.cpu().numpy().astype(np.float32)
     cam_resized = cv2.resize(cam_np, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
     cam_resized = np.clip(cam_resized, 0.0, 1.0)
     return _overlay_heatmap(rgb_array, cam_resized, alpha=0.45)
@@ -176,7 +182,7 @@ def generate_gradcam(
     """
     active_real_key = None if use_dummy else (
         model_key
-        if not isinstance(load_model(model_key, use_dummy=False), DummyModelHandle)
+        if has_real_weight(model_key)
         else get_preferred_gradcam_model_key(use_dummy=False)
     )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from src.model_registry import (
     get_primary_model_key,
     load_model,
     load_s4_metadata_config,
+    should_cache_model,
 )
 
 
@@ -269,11 +271,17 @@ def predict_single_model(
     model_obj = load_model(model_key, use_dummy=use_dummy)
     is_dummy_runtime = use_dummy or isinstance(model_obj, DummyModelHandle)
 
-    if is_dummy_runtime:
-        sig = image_signature or compute_image_signature(image)
-        probs = _predict_dummy_probabilities(spec, sig, metadata)
-    else:
-        probs = _predict_real_probabilities(model_obj, spec, image, metadata)
+    try:
+        if is_dummy_runtime:
+            sig = image_signature or compute_image_signature(image)
+            probs = _predict_dummy_probabilities(spec, sig, metadata)
+        else:
+            probs = _predict_real_probabilities(model_obj, spec, image, metadata)
+    finally:
+        # Bebaskan RAM segera untuk model besar (S1/S2) agar aman di Streamlit Cloud (~1 GB RAM)
+        if not should_cache_model(model_key):
+            del model_obj
+            gc.collect()
 
     return _format_prediction_result(
         spec=spec,

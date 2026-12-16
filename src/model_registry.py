@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -33,6 +34,7 @@ class ModelSpec:
     description: str
     normalize_imagenet: bool = True
     supports_gradcam: bool = False
+    keep_cached: bool = True
 
     @property
     def display_name(self) -> str:
@@ -51,6 +53,16 @@ class DummyModelHandle:
     is_dummy: bool = True
 
 
+# Default hemat RAM untuk Streamlit Community Cloud (~1 GB RAM):
+# model besar (S1 222 MB & S2 90 MB) dimuat on-demand lalu langsung dilepas dari RAM.
+# Set PADDY_CACHE_ALL_MODELS=true jika deploy di server ber-RAM besar (mis. 16 GB).
+CACHE_ALL_MODELS: bool = os.getenv("PADDY_CACHE_ALL_MODELS", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "y",
+}
+
 # Registry utama 5 skenario proyek Paddy Doctor (mudah ditambah atau dikurangi)
 MODEL_REGISTRY: Dict[str, ModelSpec] = {
     "S1": ModelSpec(
@@ -62,6 +74,7 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         description="Arsitektur CNN dasar dari nol menggunakan input citra daun (skala 0..1).",
         normalize_imagenet=False,
         supports_gradcam=True,
+        keep_cached=False,
     ),
     "S2": ModelSpec(
         key="S2",
@@ -69,9 +82,10 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         weight_filename="s2_best.pt",
         requires_metadata=False,
         model_type="pytorch",
-        description="Transfer learning ResNet-50 (Model Utama Citra sementara & sumber Grad-CAM).",
+        description="Transfer learning ResNet-50 menggunakan input citra daun.",
         normalize_imagenet=True,
         supports_gradcam=True,
+        keep_cached=False,
     ),
     "S3": ModelSpec(
         key="S3",
@@ -79,9 +93,10 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         weight_filename="s3_best.pt",
         requires_metadata=False,
         model_type="pytorch",
-        description="Transfer learning EfficientNet-B0 menggunakan input citra daun.",
+        description="Transfer learning EfficientNet-B0 (Model Utama Citra & sumber Grad-CAM).",
         normalize_imagenet=True,
         supports_gradcam=True,
+        keep_cached=True,
     ),
     "S4": ModelSpec(
         key="S4",
@@ -92,6 +107,7 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         description="Fusi fitur citra EfficientNet-B0 dengan metadata varietas dan umur tanaman.",
         normalize_imagenet=True,
         supports_gradcam=True,
+        keep_cached=True,
     ),
     "S5": ModelSpec(
         key="S5",
@@ -102,6 +118,7 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         description="Meta-learner ensemble heterogen berbasis citra dan metadata (Model Utama Multimodal).",
         normalize_imagenet=True,
         supports_gradcam=False,
+        keep_cached=True,
     ),
 }
 
@@ -226,10 +243,8 @@ def has_real_weight(model_key: str) -> bool:
     return get_model_spec(model_key).weight_path.exists()
 
 
-@st.cache_resource(show_spinner=False)
-def _load_model_cached(model_key: str, use_dummy: bool, weight_mtime: float) -> Any:
-    """Internal cached loader yang otomatis memuat ulang jika file bobot berubah di disk."""
-    _ = weight_mtime
+def _load_model_uncached(model_key: str, use_dummy: bool) -> Any:
+    """Memuat model langsung dari disk tanpa ditahan di cache RAM permanen."""
     spec = get_model_spec(model_key)
 
     if use_dummy or not spec.weight_path.exists():
@@ -243,16 +258,30 @@ def _load_model_cached(model_key: str, use_dummy: bool, weight_mtime: float) -> 
     raise ValueError(f"Tipe model tidak dikenali untuk {model_key}: {spec.model_type}")
 
 
-def load_model(model_key: str, use_dummy: bool = USE_DUMMY_MODEL) -> Any:
-    """Memuat satu model berdasarkan model_key dengan caching @st.cache_resource.
+@st.cache_resource(show_spinner=False)
+def _load_model_cached(model_key: str, use_dummy: bool, weight_mtime: float) -> Any:
+    """Internal cached loader yang otomatis memuat ulang jika file bobot berubah di disk."""
+    _ = weight_mtime
+    return _load_model_uncached(model_key=model_key, use_dummy=use_dummy)
 
-    - Jika use_dummy=True: selalu mengembalikan DummyModelHandle.
-    - Jika use_dummy=False: memuat bobot asli apabila file .pt/.joblib ada di models/,
-      dan fallback aman ke DummyModelHandle untuk skenario yang bobotnya belum diunduh.
+
+def should_cache_model(model_key: str) -> bool:
+    """Menentukan apakah model ditahan di @st.cache_resource atau dilepas setelah inferensi."""
+    return CACHE_ALL_MODELS or get_model_spec(model_key).keep_cached
+
+
+def load_model(model_key: str, use_dummy: bool = USE_DUMMY_MODEL) -> Any:
+    """Memuat satu model berdasarkan model_key.
+
+    - Model ringan/utama (S3, S4, S5) ditahan di cache @st.cache_resource agar instan.
+    - Model besar (S1, S2) dimuat on-demand lalu dilepas dari RAM setelah inferensi
+      agar aman pada server ber-RAM ~1 GB (Streamlit Community Cloud).
     """
     spec = get_model_spec(model_key)
-    weight_mtime: float = spec.weight_path.stat().st_mtime if spec.weight_path.exists() else -1.0
-    return _load_model_cached(model_key=model_key, use_dummy=use_dummy, weight_mtime=weight_mtime)
+    if should_cache_model(model_key):
+        weight_mtime: float = spec.weight_path.stat().st_mtime if spec.weight_path.exists() else -1.0
+        return _load_model_cached(model_key=model_key, use_dummy=use_dummy, weight_mtime=weight_mtime)
+    return _load_model_uncached(model_key=model_key, use_dummy=use_dummy)
 
 
 @st.cache_resource(show_spinner=False)

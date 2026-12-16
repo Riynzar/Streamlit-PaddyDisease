@@ -1,8 +1,11 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
 streamlit>=1.49.0
 numpy>=1.26.0
 pillow>=10.4.0
 opencv-python-headless>=4.10.0.84
 scikit-learn>=1.5.0
 joblib>=1.4.0
-torch>=2.3.0
-torchvision>=0.18.0
+torch==2.14.1+cpu; sys_platform == "linux"
+torchvision==0.29.1+cpu; sys_platform == "linux"
+torch>=2.3.0; sys_platform != "linux"
+torchvision>=0.18.0; sys_platform != "linux"
