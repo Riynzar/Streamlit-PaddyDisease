@@ -1,9 +1,18 @@
 [theme]
 primaryColor = "#c6e86c"
 backgroundColor = "#f4f6f0"
-secondaryBackgroundColor = "#263814"
+secondaryBackgroundColor = "#eaf0e2"
 textColor = "#1c2b0e"
 font = "sans serif"
+
+# Sidebar gelap: widget bawaan (radio, file chip, ikon bantuan) ikut warna terang
+[theme.sidebar]
+backgroundColor = "#263814"
+secondaryBackgroundColor = "#34491f"
+textColor = "#ffffff"
+
+[client]
+toolbarMode = "minimal"
 
 [server]
 maxUploadSize = 20
