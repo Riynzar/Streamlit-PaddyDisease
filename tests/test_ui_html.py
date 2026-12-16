@@ -56,11 +56,13 @@ def test_table_rows_sorted_and_primary_marked():
     assert out.count("pd-row-primary") == 1
 
 
-def test_table_agree_rows():
+def test_only_primary_row_is_highlighted():
+    # Baris yang sepakat dengan model utama tidak lagi diwarnai (membingungkan tanpa legenda)
     primary = make_result("S3", [("Blast", 0.5)])
     comps = [make_result("S1", [("Blast", 0.6)]), make_result("S2", [("Normal", 0.7)])]
     out = comparison_table_html(primary, comps)
-    assert out.count("pd-row-agree") == 1
+    assert "pd-row-agree" not in out
+    assert out.count('class="pd-row-primary"') == 1
 
 
 def test_table_unavailable_row():
@@ -94,10 +96,62 @@ def test_dummy_results_are_labelled():
     real = make_result("S1", [("Blast", 0.6)])
     table = comparison_table_html(primary, [real])
     assert table.count("(dummy)") == 1
-    assert "model dummy" in primary_result_html(primary, low_confidence=False)
 
 
 def test_real_results_have_no_dummy_label():
     primary = make_result("S3", [("Blast", 0.5)])
     out = comparison_table_html(primary, []) + primary_result_html(primary, low_confidence=False)
     assert "dummy" not in out
+
+
+# --- Info yang dipulihkan dari versi main ---
+
+def test_primary_card_has_no_badge_pills():
+    r = make_result("S5", [("Blast", 0.8), ("Normal", 0.1), ("Hispa", 0.05)])
+    out = primary_result_html(r, low_confidence=False)
+    assert "Model utama · Top-3" in out
+    assert "pd-badge" not in out
+    assert "Model asli" not in out
+
+
+def test_primary_has_bar_for_top1_and_alternatives():
+    r = make_result("S3", [("Blast", 0.8), ("Normal", 0.1), ("Hispa", 0.05)])
+    out = primary_result_html(r, low_confidence=False)
+    assert out.count('class="pd-rbar"') == 3
+    assert "#2" in out and "#3" in out
+
+
+def test_disease_card_shows_local_name_category_and_lists():
+    from src.ui_html import disease_info_html
+
+    info = {
+        "name": "Bacterial Leaf Blight",
+        "local_name": "Hawar Daun Bakteri (Kresek)",
+        "category": "Penyakit Bakteri",
+        "description": "Deskripsi <b>x</b>",
+        "symptoms": ["Gejala 1", "Gejala 2"],
+        "treatment": ["Saran 1"],
+    }
+    out = disease_info_html(info)
+    assert "Hawar Daun Bakteri (Kresek)" in out
+    assert "Penyakit Bakteri" in out
+    assert "Gejala khas" in out and "Saran penanganan awal" in out
+    assert out.count("<li>") == 3
+    assert "<b>" not in out
+    assert "\n" not in out
+
+
+def test_disease_card_hides_local_name_when_same_as_name():
+    from src.ui_html import disease_info_html
+
+    info = {"name": "Blast", "local_name": "blast", "category": "Jamur", "description": "",
+            "symptoms": [], "treatment": []}
+    assert "(blast)" not in disease_info_html(info)
+
+
+def test_preview_summary_lists_file_mode_and_metadata():
+    from src.ui_html import preview_summary_html
+
+    out = preview_summary_html("daun.jpg", "Citra + metadata", {"variety": "IR20", "age": 60})
+    assert "daun.jpg" in out and "Citra + metadata" in out and "IR20 · 60 hari" in out
+    assert "IR20" not in preview_summary_html("daun.jpg", "Citra", None)

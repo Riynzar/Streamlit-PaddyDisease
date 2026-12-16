@@ -6,7 +6,7 @@ import gc
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 from PIL import Image
@@ -345,10 +345,10 @@ def predict_single_model(
         else:
             probs = _predict_real_probabilities(model_obj, spec, image, metadata)
     finally:
-        # Bebaskan RAM segera untuk model besar (S1/S2) agar aman di Streamlit Cloud (~1 GB RAM)
+        # Lepas referensi model besar (S1/S2) segera agar RAM aman di Streamlit Cloud (~1 GB);
+        # gc.collect() penuh cukup sekali di akhir pipeline (lihat run_inference_pipeline).
         if not should_cache_model(model_key):
             del model_obj
-            gc.collect()
 
     return _format_prediction_result(
         spec=spec,
@@ -358,16 +358,28 @@ def predict_single_model(
     )
 
 
+def prediction_cache_key(
+    file_id: str, mode: str, metadata: Optional[Dict[str, Any]]
+) -> tuple:
+    """Kunci cache hasil prediksi per sesi: foto + mode + metadata (urutan kunci tidak berpengaruh)."""
+    meta = tuple(sorted(metadata.items())) if metadata else None
+    return (file_id, mode, meta)
+
+
 def run_inference_pipeline(
     image: Image.Image,
     mode: str,
     metadata: Optional[Dict[str, Any]] = None,
     use_dummy: bool = USE_DUMMY_MODEL,
+    on_progress: Optional[Callable[[str, str], None]] = None,
 ) -> InferenceBundle:
     """Menjalankan inferensi penuh: Model Utama (Top-3) & Model Pembanding (Top-1).
 
     Jika mode == 'Citra', metadata secara tegas diabaikan (diset None).
+    on_progress(model_key, status) dipanggil dengan status "start", lalu "done" atau
+    "skip" (model tidak bisa jalan, mis. butuh metadata) — untuk tampilan progres.
     """
+    notify = on_progress or (lambda _key, _status: None)
     effective_metadata: Optional[Dict[str, Any]] = (
         None if mode == MODE_IMAGE_ONLY else metadata
     )
@@ -383,6 +395,7 @@ def run_inference_pipeline(
 
     results: Dict[str, ModelPredictionResult] = {}
     for key in ordered_keys:
+        notify(key, "start")
         results[key] = predict_single_model(
             model_key=key,
             image=image,
@@ -392,6 +405,10 @@ def run_inference_pipeline(
             image_signature=image_sig,
             member_results=results,
         )
+        notify(key, "done" if results[key].available else "skip")
+
+    if any(not should_cache_model(k) for k in ordered_keys if not get_model_spec(k).is_ensemble):
+        gc.collect()
 
     primary_result = results[primary_key]
     comparison_results = [results[key] for key in comparison_keys]

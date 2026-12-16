@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -237,14 +239,8 @@ def _load_real_pytorch_model(spec: ModelSpec) -> Any:
     """Memuat bobot PyTorch (.pt) pada CPU menggunakan arsitektur persis notebook S1–S4."""
     import torch
 
-    from src.architectures import (
-        EffFusion,
-        build_s1_cnn,
-        build_s2_resnet50,
-        build_s3_efficientnet_b0,
-    )
-
-    raw_ckpt = torch.load(spec.weight_path, map_location="cpu", weights_only=True)
+    # mmap: tensor dibaca langsung dari file (tanpa salinan penuh di RAM, jauh lebih cepat)
+    raw_ckpt = torch.load(spec.weight_path, map_location="cpu", weights_only=True, mmap=True)
     state_dict = (
         raw_ckpt["model_state_dict"]
         if isinstance(raw_ckpt, dict) and "model_state_dict" in raw_ckpt
@@ -252,6 +248,24 @@ def _load_real_pytorch_model(spec: ModelSpec) -> Any:
     )
 
     num_classes = len(CLASS_NAMES)
+    # Bangun di device "meta": lewati inisialisasi acak bobot (~1 detik untuk S1+S2)
+    # yang toh langsung ditimpa bobot asli lewat load_state_dict(assign=True).
+    with torch.device("meta"):
+        model = _build_architecture(spec, state_dict, num_classes)
+    model.load_state_dict(state_dict, assign=True)
+    model.eval()
+    return model
+
+
+def _build_architecture(spec: ModelSpec, state_dict: Dict[str, Any], num_classes: int) -> Any:
+    """Membangun arsitektur kosong sesuai skenario (dipanggil di dalam konteks device meta)."""
+    from src.architectures import (
+        EffFusion,
+        build_s1_cnn,
+        build_s2_resnet50,
+        build_s3_efficientnet_b0,
+    )
+
     if spec.key == "S1":
         model = build_s1_cnn(num_classes=num_classes)
     elif spec.key == "S2":
@@ -268,9 +282,6 @@ def _load_real_pytorch_model(spec: ModelSpec) -> Any:
         model = EffFusion(fusion=fusion, n_meta=n_meta, n_cls=num_classes, pretrained=False)
     else:
         raise ValueError(f"Arsitektur PyTorch belum didefinisikan untuk {spec.key}")
-
-    model.load_state_dict(state_dict)
-    model.eval()
     return model
 
 
@@ -354,3 +365,28 @@ def get_preferred_gradcam_model_key(use_dummy: bool = USE_DUMMY_MODEL) -> Option
         if has_real_weight(key):
             return key
     return None
+
+
+def _warmup(use_dummy: bool) -> None:
+    """Impor torch/torchvision & muat model ber-cache di belakang layar.
+
+    Tanpa ini, prediksi pertama setelah server menyala menunggu ~10 detik
+    (impor torch + torchvision + bangun semua model).
+    """
+    try:
+        for key, spec in MODEL_REGISTRY.items():
+            if spec.is_ensemble:
+                continue
+            model = load_model(key, use_dummy=use_dummy)
+            # Model tanpa cache (S1/S2) dibuang lagi; yang tersisa hanya cache disk OS yang hangat
+            del model
+    except Exception:  # pemanasan tidak boleh menjatuhkan aplikasi
+        logging.getLogger(__name__).exception("Pemanasan model gagal")
+
+
+@st.cache_resource(show_spinner=False)
+def start_warmup(use_dummy: bool = USE_DUMMY_MODEL) -> threading.Thread:
+    """Mulai pemanasan sekali per proses server; dipanggil tiap kunjungan tapi hanya jalan sekali."""
+    thread = threading.Thread(target=_warmup, args=(use_dummy,), name="paddy-warmup", daemon=True)
+    thread.start()
+    return thread
