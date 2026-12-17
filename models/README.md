@@ -6,7 +6,7 @@ Letakkan file bobot model hasil pelatihan untuk skenario **S1–S5** di direktor
 
 | Skenario | Nama Model | File Bobot | Format | Membutuhkan Metadata |
 | :--- | :--- | :--- | :--- | :---: |
-| **S1** | CNN Baseline | `s1_best.pt` | PyTorch (`state_dict` / checkpoint) | Tidak |
+| **S1** | CNN + aug + sampler | `s1_best.pt` | PyTorch (`state_dict` / checkpoint) | Tidak |
 | **S2** | ResNet | `s2_best.pt` | PyTorch (`state_dict` / checkpoint) | Tidak |
 | **S3** | EfficientNet-B0 *(Model Utama Citra & Grad-CAM)* | `s3_best.pt` | PyTorch (`state_dict` / checkpoint) | Tidak |
 | **S4** | Fusi Multimodal | `s4_best.pt` | PyTorch (`state_dict` / checkpoint) | Ya |

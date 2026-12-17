@@ -51,7 +51,7 @@ Streamlit-PaddyDisease/
 ├── models/
 │   ├── README.md                   # Panduan penempatan file bobot model S1–S5 (.pt / .joblib)
 │   ├── model_manifest.json         # Metadata preprocessing S4 + konfigurasi soft voting S5 (members & weights)
-│   ├── s1_best.pt                  # Bobot PyTorch S1 — CNN Baseline (Git LFS, 221.6 MiB)
+│   ├── s1_best.pt                  # Bobot PyTorch S1 — CNN + aug + sampler (Git LFS, 221.6 MiB)
 │   ├── s2_best.pt                  # Bobot PyTorch S2 — ResNet-50 (Git LFS, 90.0 MiB)
 │   ├── s3_best.pt                  # Bobot PyTorch S3 — EfficientNet-B0 (Git LFS, 15.6 MiB)
 │   ├── s4_best.pt                  # Bobot PyTorch S4 — Fusi Multimodal Gated (Git LFS, 22.5 MiB)
@@ -171,7 +171,7 @@ Buka di browser: `http://localhost:8501`
 
 | Kode | Nama Model | File Bobot | Butuh Metadata | Peran di Web App |
 | :---: | :--- | :--- | :---: | :--- |
-| **S1** | CNN Baseline | `models/s1_best.pt` | Tidak | Model Pembanding (Citra) |
+| **S1** | CNN + aug + sampler | `models/s1_best.pt` | Tidak | Model Pembanding (Citra) |
 | **S2** | ResNet-50 | `models/s2_best.pt` | Tidak | Model Pembanding (Citra) |
 | **S3** | EfficientNet-B0 | `models/s3_best.pt` | Tidak | Model Utama mode `Citra` & sumber Grad-CAM |
 | **S4** | Fusi Multimodal | `models/s4_best.pt` | Ya | Model Utama mode `Citra + metadata` (selama S5 belum ada) |

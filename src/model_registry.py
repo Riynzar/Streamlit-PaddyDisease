@@ -75,11 +75,11 @@ CACHE_ALL_MODELS: bool = os.getenv("PADDY_CACHE_ALL_MODELS", "false").strip().lo
 MODEL_REGISTRY: Dict[str, ModelSpec] = {
     "S1": ModelSpec(
         key="S1",
-        name="CNN Baseline",
+        name="CNN + aug + sampler",
         weight_filename="s1_best.pt",
         requires_metadata=False,
         model_type="pytorch",
-        description="Arsitektur CNN dasar dari nol menggunakan input citra daun (skala 0..1).",
+        description="CNN 3 blok dari nol dengan augmentasi paper Paddy Doctor dan WeightedRandomSampler (skala 0..1).",
         normalize_imagenet=False,
         supports_gradcam=True,
         keep_cached=False,

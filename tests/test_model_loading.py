@@ -82,3 +82,12 @@ def test_prediction_cache_key_separates_inputs():
     assert m1 == prediction_cache_key("leaf.jpg:7", "Citra + metadata", {"age": 60, "variety": "IR20"})
     assert m1 != prediction_cache_key("leaf.jpg:7", "Citra + metadata", {"variety": "IR20", "age": 61})
     assert a != prediction_cache_key("other.jpg:7", "Citra", None)
+
+
+def test_s1_label_matches_trained_weights_and_deck():
+    # s1_best.pt dilatih dengan augmentasi + WeightedRandomSampler (bukan baseline mentah)
+    from src.model_registry import MODEL_REGISTRY
+
+    spec = MODEL_REGISTRY["S1"]
+    assert spec.name == "CNN + aug + sampler"
+    assert "Baseline" not in spec.display_name
