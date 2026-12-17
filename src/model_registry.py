@@ -37,6 +37,7 @@ class ModelSpec:
     normalize_imagenet: bool = True
     supports_gradcam: bool = False
     keep_cached: bool = True
+    image_size: int = 256  # sisi input persegi (S4 Swin-T memakai 224)
     # Khusus model_type="ensemble": kunci model anggota default (bisa di-override via manifest)
     ensemble_members: Tuple[str, ...] = ()
 
@@ -109,13 +110,14 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
     "S4": ModelSpec(
         key="S4",
         name="Fusi Multimodal",
-        weight_filename="s4_best.pt",
+        weight_filename="s4_swint_concat.pt",
         requires_metadata=True,
         model_type="pytorch",
-        description="Fusi fitur citra EfficientNet-B0 dengan metadata varietas dan umur tanaman.",
+        description="Fusi fitur citra Swin-T dengan metadata varietas dan umur tanaman (concat, 224 px).",
         normalize_imagenet=True,
-        supports_gradcam=True,
+        supports_gradcam=False,
         keep_cached=True,
+        image_size=224,
     ),
     "S5": ModelSpec(
         key="S5",
@@ -250,7 +252,9 @@ def _load_real_pytorch_model(spec: ModelSpec) -> Any:
     num_classes = len(CLASS_NAMES)
     # Bangun di device "meta": lewati inisialisasi acak bobot (~1 detik untuk S1+S2)
     # yang toh langsung ditimpa bobot asli lewat load_state_dict(assign=True).
-    with torch.device("meta"):
+    # timm (Swin-T) menghitung buffer posisi saat inisialisasi, jadi tidak bisa di device "meta".
+    device = "cpu" if any(k.startswith("enc.") for k in state_dict) else "meta"
+    with torch.device(device):
         model = _build_architecture(spec, state_dict, num_classes)
     model.load_state_dict(state_dict, assign=True)
     model.eval()
@@ -261,6 +265,7 @@ def _build_architecture(spec: ModelSpec, state_dict: Dict[str, Any], num_classes
     """Membangun arsitektur kosong sesuai skenario (dipanggil di dalam konteks device meta)."""
     from src.architectures import (
         EffFusion,
+        SwinFusion,
         build_s1_cnn,
         build_s2_resnet50,
         build_s3_efficientnet_b0,
@@ -274,11 +279,14 @@ def _build_architecture(spec: ModelSpec, state_dict: Dict[str, Any], num_classes
         model = build_s3_efficientnet_b0(num_classes=num_classes, pretrained=False, dropout=0.3)
     elif spec.key == "S4":
         s4_cfg = load_s4_metadata_config()
+        n_meta = int(s4_cfg.get("n_meta", len(VARIETIES) + 2))
+        if any(k.startswith("enc.") for k in state_dict):
+            # Checkpoint Swin-T (timm) dari S4d_swin_30epoch: encoder berawalan "enc."
+            return SwinFusion(fusion="concat", n_meta=n_meta, n_cls=num_classes, pretrained=False)
         fusion = s4_cfg.get("fusion")
         if fusion not in {"concat", "gated", "none"}:
             # Deteksi otomatis tipe fusi langsung dari kunci state_dict
             fusion = "gated" if any(k.startswith("gate.") for k in state_dict) else "concat"
-        n_meta = int(s4_cfg.get("n_meta", len(VARIETIES) + 2))
         model = EffFusion(fusion=fusion, n_meta=n_meta, n_cls=num_classes, pretrained=False)
     else:
         raise ValueError(f"Arsitektur PyTorch belum didefinisikan untuk {spec.key}")

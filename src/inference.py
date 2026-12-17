@@ -81,9 +81,13 @@ def _derive_seed(*parts: str) -> int:
     return int.from_bytes(digest[:4], byteorder="big", signed=False)
 
 
-def preprocess_image(image: Image.Image, normalize_imagenet: bool = True) -> np.ndarray:
-    """Preprocessing citra sesuai notebook S1–S4 (Resize 256x256, ToTensor, opsional Normalize)."""
-    rgb_img = image.convert("RGB").resize(IMAGE_SIZE, Image.Resampling.BILINEAR)
+def preprocess_image(
+    image: Image.Image,
+    normalize_imagenet: bool = True,
+    image_size: int = IMAGE_SIZE[0],
+) -> np.ndarray:
+    """Preprocessing citra sesuai notebook S1–S4 (Resize persegi, ToTensor, opsional Normalize)."""
+    rgb_img = image.convert("RGB").resize((image_size, image_size), Image.Resampling.BILINEAR)
     arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
     if normalize_imagenet:
         mean = np.asarray(IMAGENET_MEAN, dtype=np.float32)
@@ -94,7 +98,7 @@ def preprocess_image(image: Image.Image, normalize_imagenet: bool = True) -> np.
 
 
 def encode_metadata(metadata: Optional[Dict[str, Any]]) -> np.ndarray:
-    """Mengubah metadata varietas & umur menjadi vektor 12-dim sesuai S4b_fusi_effnet_resep_S3.ipynb.
+    """Mengubah metadata varietas & umur menjadi vektor 12-dim sesuai S4d_swin_30epoch.ipynb.
 
     Urutan fitur: [10 one-hot varietas terurut alfabetis, z-score age, missing_flag].
     """
@@ -196,7 +200,9 @@ def _predict_real_probabilities(
     if spec.model_type == "pytorch":
         import torch
 
-        x_np = preprocess_image(image, normalize_imagenet=spec.normalize_imagenet)
+        x_np = preprocess_image(
+            image, normalize_imagenet=spec.normalize_imagenet, image_size=spec.image_size
+        )
         x_tensor = torch.from_numpy(x_np)
 
         with torch.no_grad():

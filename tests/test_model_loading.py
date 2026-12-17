@@ -5,7 +5,7 @@ import pytest
 import torch
 from PIL import Image
 
-from src.architectures import EffFusion, build_s1_cnn, build_s2_resnet50, build_s3_efficientnet_b0
+from src.architectures import EffFusion, SwinFusion, build_s1_cnn, build_s2_resnet50, build_s3_efficientnet_b0
 from src.inference import encode_metadata, preprocess_image
 from src.model_registry import _load_real_pytorch_model, get_model_spec, load_s4_metadata_config
 
@@ -23,8 +23,11 @@ def _reference_model(key):
         model = build_s3_efficientnet_b0(10, pretrained=False, dropout=0.3)
     else:
         cfg = load_s4_metadata_config()
-        fusion = cfg.get("fusion") or ("gated" if any(k.startswith("gate.") for k in sd) else "concat")
-        model = EffFusion(fusion=fusion, n_meta=int(cfg["n_meta"]), n_cls=10, pretrained=False)
+        if any(k.startswith("enc.") for k in sd):
+            model = SwinFusion(fusion="concat", n_meta=int(cfg["n_meta"]), n_cls=10, pretrained=False)
+        else:
+            fusion = cfg.get("fusion") or ("gated" if any(k.startswith("gate.") for k in sd) else "concat")
+            model = EffFusion(fusion=fusion, n_meta=int(cfg["n_meta"]), n_cls=10, pretrained=False)
     model.load_state_dict(sd)
     return model.eval()
 
@@ -33,7 +36,9 @@ def _logits(model, key):
     spec = get_model_spec(key)
     rng = np.random.default_rng(0)
     img = Image.fromarray(rng.integers(0, 255, (300, 300, 3), dtype=np.uint8))
-    x = torch.from_numpy(preprocess_image(img, normalize_imagenet=spec.normalize_imagenet))
+    x = torch.from_numpy(
+        preprocess_image(img, normalize_imagenet=spec.normalize_imagenet, image_size=spec.image_size)
+    )
     with torch.no_grad():
         if key == "S4":
             m = torch.from_numpy(encode_metadata({"variety": "ADT45", "age": 60})).unsqueeze(0)
@@ -91,3 +96,18 @@ def test_s1_label_matches_trained_weights_and_deck():
     spec = MODEL_REGISTRY["S1"]
     assert spec.name == "CNN + aug + sampler"
     assert "Baseline" not in spec.display_name
+
+
+def test_s4_is_swin_t_concat_checkpoint_at_224():
+    # S4 = Swin-T (timm) + fusi concat, dilatih di 224 px (S4d_swin_30epoch)
+    spec = get_model_spec("S4")
+    assert spec.weight_filename == "s4_swint_concat.pt"
+    assert spec.image_size == 224
+    x = preprocess_image(Image.new("RGB", (300, 200)), normalize_imagenet=True, image_size=spec.image_size)
+    assert x.shape == (1, 3, 224, 224)
+    if not spec.weight_path.exists():
+        pytest.skip(f"bobot {spec.weight_filename} tidak tersedia")
+    model = _load_real_pytorch_model(spec)
+    with torch.no_grad():
+        out = model(torch.zeros(1, 3, 224, 224), torch.zeros(1, 12))
+    assert tuple(out.shape) == (1, 10)

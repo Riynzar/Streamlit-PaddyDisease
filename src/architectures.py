@@ -139,3 +139,39 @@ class EffFusion(nn.Module):
 
     def forward(self, x: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
         return self.head(self.img_feats(self.features(x)), meta)
+
+
+class SwinFusion(nn.Module):
+    """S4 — Fusi Multimodal Swin-T + Metadata (identik dengan FusionNet di S4d_swin_30epoch.ipynb).
+
+    Encoder: timm swin_tiny_patch4_window7_224 tanpa head (num_classes=0), input 3 x 224 x 224.
+    Fusi concat: [proyeksi citra 256-d, MLP metadata 64-d] -> LayerNorm -> Dropout -> Linear.
+    Input metadata: vektor 12 dimensi = [10 one-hot variety terurut alfabetis, z-score age, missing_flag].
+    """
+
+    def __init__(
+        self,
+        fusion: str = "concat",
+        n_meta: int = 12,
+        n_cls: int = 10,
+        pretrained: bool = False,
+    ) -> None:
+        super().__init__()
+        if fusion != "concat":
+            raise ValueError(f"SwinFusion hanya mendukung fusion='concat', bukan '{fusion}'")
+        import timm
+
+        self.fusion = fusion
+        self.enc = timm.create_model("swin_tiny_patch4_window7_224", pretrained=pretrained, num_classes=0)
+        dim = self.enc.num_features  # 768
+        self.img_proj = nn.Sequential(nn.Linear(dim, 256), nn.GELU(), nn.Dropout(0.2))
+        self.meta_mlp = nn.Sequential(
+            nn.Linear(n_meta, 64), nn.GELU(), nn.Dropout(0.1), nn.Linear(64, 64), nn.GELU()
+        )
+        self.head = nn.Sequential(nn.LayerNorm(256 + 64), nn.Dropout(0.3), nn.Linear(256 + 64, n_cls))
+        self.last_gate = None
+
+    def forward(self, x: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
+        feats = self.enc(x)
+        z = torch.cat([self.img_proj(feats), self.meta_mlp(meta)], dim=1)
+        return self.head(z)

@@ -13,7 +13,7 @@
     "tungro"
   ],
   "s4": {
-    "fusion": "gated",
+    "fusion": "concat",
     "varieties": [
       "ADT45",
       "AndraPonni",

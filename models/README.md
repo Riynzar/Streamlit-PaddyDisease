@@ -9,7 +9,7 @@ Letakkan file bobot model hasil pelatihan untuk skenario **S1–S5** di direktor
 | **S1** | CNN + aug + sampler | `s1_best.pt` | PyTorch (`state_dict` / checkpoint) | Tidak |
 | **S2** | ResNet | `s2_best.pt` | PyTorch (`state_dict` / checkpoint) | Tidak |
 | **S3** | EfficientNet-B0 *(Model Utama Citra & Grad-CAM)* | `s3_best.pt` | PyTorch (`state_dict` / checkpoint) | Tidak |
-| **S4** | Fusi Multimodal | `s4_best.pt` | PyTorch (`state_dict` / checkpoint) | Ya |
+| **S4** | Fusi Multimodal Swin-T (concat, 224 px) | `s4_swint_concat.pt` | PyTorch (`state_dict`, dari `S4d_swin_30epoch`) | Ya |
 | **S5** | Ensemble Heterogen *(Model Utama Citra + Metadata)* | — (tanpa file bobot) | Soft voting S1–S4 | Ya |
 
 ### Konfigurasi S5 (Soft Voting)

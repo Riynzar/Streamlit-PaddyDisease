@@ -54,7 +54,7 @@ Streamlit-PaddyDisease/
 │   ├── s1_best.pt                  # Bobot PyTorch S1 — CNN + aug + sampler (Git LFS, 221.6 MiB)
 │   ├── s2_best.pt                  # Bobot PyTorch S2 — ResNet-50 (Git LFS, 90.0 MiB)
 │   ├── s3_best.pt                  # Bobot PyTorch S3 — EfficientNet-B0 (Git LFS, 15.6 MiB)
-│   ├── s4_best.pt                  # Bobot PyTorch S4 — Fusi Multimodal Gated (Git LFS, 22.5 MiB)
+│   ├── s4_swint_concat.pt          # Bobot PyTorch S4 — Swin-T + Fusi Multimodal Concat, 224 px (Git LFS, 106 MiB)
 ├── notebooks/
 │   ├── README.md                   # Keterangan notebook referensi eksperimen
 │   ├── baseline.ipynb              # Eksperimen baseline CNN mentah
@@ -110,7 +110,7 @@ pip install -r requirements.txt
 > **Catatan GPU (Opsional):** Untuk inferensi di web app, `torch` CPU sudah sangat cepat (~35–133 ms/gambar). Jika ingin melatih model secara lokal dengan GPU NVIDIA CUDA, instal PyTorch sesuai versi CUDA Anda dari [pytorch.org](https://pytorch.org/get-started/locally/).
 
 ### 3. Bobot Model untuk Deploy (`models/`)
-- Seluruh file bobot (`s1_best.pt`, `s2_best.pt`, `s3_best.pt`, `s4_best.pt`) dikelola otomatis melalui **Git LFS** (`.gitattributes`), sehingga semuanya siap langsung di-deploy bersama `models/model_manifest.json` tanpa kena batas ukuran file 100 MB.
+- Seluruh file bobot (`s1_best.pt`, `s2_best.pt`, `s3_best.pt`, `s4_swint_concat.pt`) dikelola otomatis melalui **Git LFS** (`.gitattributes`), sehingga semuanya siap langsung di-deploy bersama `models/model_manifest.json` tanpa kena batas ukuran file 100 MB.
 - Jika suatu bobot belum ada di `models/`, aplikasi tetap berjalan lancar tanpa error (otomatis fallback ke mode *Dummy* hanya untuk skenario tersebut).
 - Untuk melatih ulang & mengekspor bobot S2–S4 di Google Colab (GPU L4), jalankan [notebooks/Colab_Train_Export_S2_to_S4.ipynb](notebooks/Colab_Train_Export_S2_to_S4.ipynb).
 
@@ -174,5 +174,5 @@ Buka di browser: `http://localhost:8501`
 | **S1** | CNN + aug + sampler | `models/s1_best.pt` | Tidak | Model Pembanding (Citra) |
 | **S2** | ResNet-50 | `models/s2_best.pt` | Tidak | Model Pembanding (Citra) |
 | **S3** | EfficientNet-B0 | `models/s3_best.pt` | Tidak | Model Utama mode `Citra` & sumber Grad-CAM |
-| **S4** | Fusi Multimodal | `models/s4_best.pt` | Ya | Model Utama mode `Citra + metadata` (selama S5 belum ada) |
+| **S4** | Fusi Multimodal Swin-T (concat) | `models/s4_swint_concat.pt` | Ya | Model Utama mode `Citra + metadata` (selama S5 belum ada) |
 | **S5** | Ensemble Heterogen | — (soft voting S1–S4, `model_manifest.json` → `s5`) | Ya | Model Utama mode `Citra + metadata` |
