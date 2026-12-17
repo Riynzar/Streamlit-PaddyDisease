@@ -132,7 +132,9 @@ def _generate_real_gradcam(
     rgb_array = np.asarray(rgb_image, dtype=np.uint8)
     orig_h, orig_w = rgb_array.shape[:2]
 
-    x_np = preprocess_image(rgb_image, normalize_imagenet=spec.normalize_imagenet)
+    x_np = preprocess_image(
+        rgb_image, normalize_imagenet=spec.normalize_imagenet, image_size=spec.image_size
+    )
     x_tensor = torch.from_numpy(x_np)
 
     feats: dict = {}

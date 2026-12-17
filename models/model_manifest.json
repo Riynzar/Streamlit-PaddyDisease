@@ -13,7 +13,7 @@
     "tungro"
   ],
   "s4": {
-    "fusion": "gated",
+    "fusion": "concat",
     "varieties": [
       "ADT45",
       "AndraPonni",
@@ -29,5 +29,20 @@
     "age_mean": 64.02148302148302,
     "age_std": 8.973261814952078,
     "n_meta": 12
+  },
+  "s5": {
+    "method": "soft_voting",
+    "members": [
+      "S5-resnet50_image",
+      "S5-effb0_concat",
+      "S5-effb0_gated",
+      "S5-swint_concat"
+    ],
+    "weights": {
+      "S5-resnet50_image": 1.0,
+      "S5-effb0_concat": 1.0,
+      "S5-effb0_gated": 1.0,
+      "S5-swint_concat": 1.0
+    }
   }
 }

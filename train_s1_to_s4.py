@@ -785,7 +785,7 @@ def main() -> None:
     total_min = (time.time() - t_all) / 60.0
     print(f"\n{'=' * 72}", flush=True)
     print(f"[ALL DONE] Total waktu: {total_min:.2f} menit", flush=True)
-    print(f"  S1 (CNN Baseline)    : Test Acc={r_s1['test_acc']:.4f} | Macro-F1={r_s1['test_macro_f1']:.4f}", flush=True)
+    print(f"  S1 (CNN+aug+sampler) : Test Acc={r_s1['test_acc']:.4f} | Macro-F1={r_s1['test_macro_f1']:.4f}", flush=True)
     print(f"  S2 (ResNet-50)       : Test Acc={r_s2['test_acc']:.4f} | Macro-F1={r_s2['test_macro_f1']:.4f}", flush=True)
     print(f"  S3 (EfficientNet-B0) : Test Acc={r_s3['test_acc']:.4f} | Macro-F1={r_s3['test_macro_f1']:.4f}", flush=True)
     print(f"  S4 ({best_s4['fusion']:6s} terbaik) : Test Acc={best_s4['test_acc']:.4f} | Macro-F1={best_s4['test_macro_f1']:.4f}", flush=True)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import html
 import io
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image, ImageOps
 
 from src.config import (
@@ -14,7 +16,6 @@ from src.config import (
     AGE_MAX,
     AGE_MIN,
     CLASS_NAMES,
-    MODE_IMAGE_METADATA,
     MODE_IMAGE_ONLY,
     PREDICTION_MODES,
     USE_DUMMY_MODEL,
@@ -22,13 +23,17 @@ from src.config import (
 )
 from src.disease_info import get_disease_info
 from src.gradcam_utils import generate_gradcam
-from src.inference import InferenceBundle, ModelPredictionResult, run_inference_pipeline
-from src.model_registry import (
-    GRADCAM_MODEL_KEY,
-    MODEL_REGISTRY,
-    get_preferred_gradcam_model_key,
-    get_primary_model_key,
-    has_real_weight,
+from src.inference import InferenceBundle, prediction_cache_key, run_inference_pipeline
+from src.landing import landing_html
+from src.model_registry import GRADCAM_MODEL_KEY, MODEL_REGISTRY, start_warmup
+from src.ui_html import (
+    comparison_table_html,
+    disease_info_html,
+    is_low_confidence,
+    preview_summary_html,
+    primary_result_html,
+    progress_steps_html,
+    scan_image_html,
 )
 
 st.set_page_config(
@@ -39,153 +44,198 @@ st.set_page_config(
 )
 
 
+
 def inject_custom_css() -> None:
     """Menyuntikkan tema visual & styling kustom sesuai spesifikasi Paddy Doctor."""
     st.markdown(
         """
 <style>
-/* ===== Global & Main Canvas ===== */
-.stApp {
-    background-color: #f4f6f0;
-    color: #1c2b0e;
+@import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500;0,9..144,600;1,9..144,400;1,9..144,500&display=swap');
+
+/* ===== Kanvas ===== */
+:root {
+    --pd-shadow-sm: 0 1px 2px rgba(28, 43, 14, 0.05), 0 8px 20px -12px rgba(28, 43, 14, 0.18);
+    --pd-shadow-md: 0 2px 4px rgba(28, 43, 14, 0.06), 0 18px 36px -18px rgba(28, 43, 14, 0.32);
+    --pd-shadow-lg: 0 30px 60px -30px rgba(28, 43, 14, 0.45);
 }
 
-.block-container {
-    padding-top: 1.75rem;
+/* Cahaya lembut di pojok kanan atas agar kanvas tidak datar */
+[data-testid="stApp"] {
+    background:
+        radial-gradient(900px 520px at 100% 0%, rgba(198, 232, 108, 0.16) 0%, rgba(198, 232, 108, 0) 70%),
+        #f4f6f0;
+}
+
+/* Kartu putih untuk hasil */
+.pd-result,
+.pd-table-wrap,
+[data-testid="stMain"] [data-testid="stExpander"] details {
+    background: #ffffff;
+    border: 1px solid rgba(38, 56, 20, 0.06) !important;
+    border-radius: 18px !important;
+    box-shadow: var(--pd-shadow-sm);
+}
+
+.pd-result {
+    padding: 1.4rem 1.5rem 1rem 1.5rem;
+    background: linear-gradient(160deg, #3a561f 0%, #1f2e10 100%) !important;
+    border-color: transparent !important;
+    box-shadow: var(--pd-shadow-md);
+}
+
+.pd-result .pd-muted {
+    color: #b9c7a6;
+    font-size: 0.85rem;
+}
+
+.pd-result .pd-top1-name {
+    color: #ffffff;
+}
+
+.pd-result .pd-top1-pct {
+    color: #c6e86c;
+}
+
+.pd-result .pd-lowconf {
+    color: #f3d77a;
+}
+
+.pd-result .pd-alt {
+    padding: 0.55rem 0 0.1rem 0;
+    border-top: 1px solid #e1e7da;
+    margin-top: 0.55rem;
+}
+
+.pd-alt-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    font-size: 0.9rem;
+    color: #465738;
+    margin-bottom: 0.35rem;
+}
+
+.pd-table-wrap {
+    padding: 0.4rem 1.1rem;
+}
+
+[data-testid="stMain"] [data-testid="stImage"] img {
+    border-radius: 16px;
+    box-shadow: var(--pd-shadow-md);
+}
+.block-container,
+[data-testid="stMainBlockContainer"] {
+    padding-top: 4rem;
     padding-bottom: 2.5rem;
     max-width: 1200px;
 }
 
-/* Header bar Streamlit agar menyatu dengan latar utama */
 header[data-testid="stHeader"] {
-    background-color: rgba(244, 246, 240, 0.9);
+    background-color: transparent;
 }
 
-/* ===== Sidebar Kiri (#263814) ===== */
+.pd-h1 {
+    font-family: 'Fraunces', Georgia, serif;
+    font-size: 2.4rem;
+    font-weight: 500;
+    line-height: 1.1;
+    letter-spacing: -0.01em;
+    color: #1c2b0e;
+    margin-bottom: 0.5rem;
+}
+
+.pd-h1 em {
+    color: #66755a;
+}
+
+.pd-h2 {
+    font-family: 'Fraunces', Georgia, serif;
+    font-size: 1.35rem;
+    font-weight: 500;
+    color: #1c2b0e;
+    margin: 1.75rem 0 0.6rem 0;
+}
+
+/* ===== Sidebar ===== */
 section[data-testid="stSidebar"] {
-    background-color: #263814;
-    border-right: 1px solid #1c2b0e;
+    border-right: none;
+    background: linear-gradient(180deg, #2d4317 0%, #1f2e10 100%) !important;
+    box-shadow: 8px 0 30px -20px rgba(18, 28, 8, 0.6);
+}
+
+section[data-testid="stSidebar"] > div {
+    background: transparent !important;
+}
+
+/* Tombol collapse bawaan melayang di kanan atas, tidak mendorong judul */
+section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.75rem;
+    height: auto;
+    padding: 0;
+    z-index: 1001;
 }
 
 section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {
     padding-top: 1.5rem;
 }
 
-section[data-testid="stSidebar"] h1,
-section[data-testid="stSidebar"] h2,
-section[data-testid="stSidebar"] h3,
-section[data-testid="stSidebar"] p,
-section[data-testid="stSidebar"] label,
-section[data-testid="stSidebar"] .stMarkdown,
-section[data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
-section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p,
-section[data-testid="stSidebar"] div[role="radiogroup"] label p {
-    color: #ffffff !important;
-}
-
-.sidebar-brand {
-    margin-bottom: 1.2rem;
-    padding-bottom: 1rem;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.14);
-}
-
 .sidebar-brand-title {
-    color: #c6e86c !important;
-    font-size: 1.85rem;
-    font-weight: 800;
-    letter-spacing: -0.02em;
-    line-height: 1.15;
-    margin: 0 0 0.25rem 0;
+    font-family: 'Fraunces', Georgia, serif;
+    color: #c6e86c;
+    font-size: 1.6rem;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    margin-bottom: 0.75rem;
 }
 
-.sidebar-brand-subtitle {
-    color: #e2ebd8 !important;
-    font-size: 0.92rem;
-    font-weight: 400;
-    margin: 0;
-}
-
-.sidebar-section-label {
-    color: #c6e86c !important;
-    font-size: 0.78rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    margin: 1.15rem 0 0.35rem 0;
-}
-
-/* File Uploader di Sidebar */
-section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] {
-    background-color: rgba(255, 255, 255, 0.07);
-    border: 1.5px dashed rgba(198, 232, 108, 0.55);
-    border-radius: 12px;
-    padding: 0.85rem;
-}
-
-section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] span,
-section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] small,
-section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] div {
-    color: #ffffff !important;
-}
-
-section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] button {
-    background-color: #ffffff !important;
-    color: #1c2b0e !important;
-    border: none !important;
-    font-weight: 600 !important;
-    border-radius: 8px !important;
-}
-
-section[data-testid="stSidebar"] [data-testid="stFileUploaderFileName"],
-section[data-testid="stSidebar"] [data-testid="stFileUploaderFile"] small {
-    color: #e9f2df !important;
-}
-
-/* Selectbox di Sidebar: teks tetap jelas & terbaca */
-section[data-testid="stSidebar"] div[data-baseweb="select"] > div {
-    background-color: #ffffff !important;
-    color: #1c2b0e !important;
-    border-radius: 10px !important;
-    border: 1px solid rgba(255, 255, 255, 0.2) !important;
-}
-
-section[data-testid="stSidebar"] div[data-baseweb="select"] span,
-section[data-testid="stSidebar"] div[data-baseweb="select"] input {
-    color: #1c2b0e !important;
-    -webkit-text-fill-color: #1c2b0e !important;
-}
-
-section[data-testid="stSidebar"] div[data-baseweb="select"][aria-disabled="true"] > div,
-section[data-testid="stSidebar"] [data-testid="stSelectbox"] div[aria-disabled="true"] {
-    background-color: rgba(255, 255, 255, 0.14) !important;
-    border-color: rgba(255, 255, 255, 0.12) !important;
-    opacity: 0.65;
-}
-
-section[data-testid="stSidebar"] [data-testid="stSelectbox"] div[aria-disabled="true"] span {
-    color: #d7e2cc !important;
-    -webkit-text-fill-color: #d7e2cc !important;
-}
-
-/* Slider di Sidebar */
-section[data-testid="stSidebar"] [data-testid="stSliderTickBarMin"],
-section[data-testid="stSidebar"] [data-testid="stSliderTickBarMax"],
-section[data-testid="stSidebar"] [data-testid="stThumbValue"] {
-    color: #ffffff !important;
-}
-
-/* Tombol Prediksi di Sidebar */
-section[data-testid="stSidebar"] .stButton > button {
+/* Tombol Upload: teks gelap di atas limau (hanya tombol utama, bukan "+" / hapus) */
+section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] [data-testid="stBaseButton-secondary"] {
     width: 100%;
     background-color: #c6e86c !important;
-    color: #1c2b0e !important;
     border: none !important;
-    border-radius: 12px !important;
-    padding: 0.7rem 1rem !important;
+    border-radius: 999px !important;
+}
+
+section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] [data-testid="stBaseButton-secondary"] * {
+    color: #1c2b0e !important;
     font-weight: 700 !important;
-    font-size: 1rem !important;
-    letter-spacing: 0.01em;
-    transition: background-color 0.18s ease, transform 0.12s ease;
+}
+
+section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] [data-testid="stBaseButton-borderlessIcon"] * {
+    color: #c6e86c !important;
+}
+
+section[data-testid="stSidebar"] [data-testid="stTextInputRootElement"] {
+    border-radius: 8px;
+}
+
+.sidebar-warning,
+.sidebar-error {
+    font-size: 0.8rem;
+    margin: -0.25rem 0 0.5rem 0;
+}
+
+.sidebar-warning {
+    color: #f3d77a;
+}
+
+.sidebar-error {
+    color: #ffb4a8;
+}
+
+/* Tombol Prediksi */
+section[data-testid="stSidebar"] .stButton > button:not(:disabled) {
+    background: linear-gradient(180deg, #d2ef80 0%, #bde05c 100%) !important;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 10px 22px -12px rgba(198, 232, 108, 0.7);
+}
+
+section[data-testid="stSidebar"] .stButton > button {
+    background-color: #c6e86c !important;
+    border: none !important;
+    border-radius: 999px !important;
+    padding: 0.6rem 1rem !important;
     margin-top: 0.5rem;
 }
 
@@ -195,429 +245,634 @@ section[data-testid="stSidebar"] .stButton > button p {
 }
 
 section[data-testid="stSidebar"] .stButton > button:hover:not(:disabled) {
-    background-color: #b5db56 !important;
-    color: #1c2b0e !important;
+    background: linear-gradient(180deg, #c9e870 0%, #b0d64e 100%) !important;
 }
 
 section[data-testid="stSidebar"] .stButton > button:disabled {
-    background-color: rgba(198, 232, 108, 0.35) !important;
-    color: rgba(28, 43, 14, 0.65) !important;
+    background: rgba(255, 255, 255, 0.08) !important;
+    box-shadow: none;
     cursor: not-allowed;
 }
 
-.sidebar-hint {
-    color: #d3e0c5;
-    font-size: 0.8rem;
-    line-height: 1.45;
-    margin-top: 0.5rem;
-    background: rgba(255, 255, 255, 0.06);
-    padding: 0.65rem 0.75rem;
-    border-radius: 10px;
+section[data-testid="stSidebar"] .stButton > button:disabled p {
+    color: #9fb08c !important;
 }
 
-/* ===== Kartu Putih Utama ===== */
-div[data-testid="stVerticalBlockBorderWrapper"] {
-    background-color: #ffffff;
-    border: 1px solid #dce3d5 !important;
-    border-radius: 14px !important;
-    padding: 0.35rem 0.45rem;
-    box-shadow: 0 2px 8px rgba(28, 43, 14, 0.03);
-}
-
-.pd-card {
-    background-color: #ffffff;
-    border: 1px solid #dce3d5;
-    border-radius: 14px;
-    padding: 1.25rem 1.4rem;
-    margin-bottom: 1.15rem;
-    box-shadow: 0 2px 8px rgba(28, 43, 14, 0.03);
-}
-
-.pd-card-title {
-    font-size: 1.05rem;
-    font-weight: 700;
+/* ===== Hasil Model Utama ===== */
+.pd-top1-name {
+    font-family: 'Fraunces', Georgia, serif;
+    font-size: 2.3rem;
+    font-weight: 500;
     color: #1c2b0e;
-    margin: 0 0 0.6rem 0;
-}
-
-.pd-section-header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.6rem;
-    margin-bottom: 1rem;
-}
-
-.pd-section-title {
-    font-size: 1.18rem;
-    font-weight: 800;
-    color: #1c2b0e;
-    margin: 0;
-}
-
-.pd-badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.45rem;
-    align-items: center;
-}
-
-.pd-badge {
-    display: inline-block;
-    padding: 0.25rem 0.7rem;
-    border-radius: 999px;
-    font-size: 0.78rem;
-    font-weight: 700;
-}
-
-.pd-badge-mode {
-    background-color: #eaf2df;
-    color: #263814;
-    border: 1px solid #cfe0b8;
-}
-
-.pd-badge-dummy {
-    background-color: #fff6d8;
-    color: #6b4e00;
-    border: 1px solid #ebd794;
-}
-
-/* ===== Bar Probabilitas Top-3 Model Utama ===== */
-.pd-top1-box {
-    background-color: #f7faf2;
-    border: 1.5px solid #263814;
-    border-radius: 12px;
-    padding: 1rem 1.15rem;
-    margin-bottom: 0.9rem;
-}
-
-.pd-top1-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 0.75rem;
-    margin-bottom: 0.45rem;
-}
-
-.pd-top1-label {
-    font-size: 1.25rem;
-    font-weight: 800;
-    color: #1c2b0e;
-}
-
-.pd-top1-rank {
-    display: inline-block;
-    background-color: #263814;
-    color: #c6e86c;
-    font-size: 0.72rem;
-    font-weight: 700;
-    padding: 0.18rem 0.55rem;
-    border-radius: 999px;
-    margin-right: 0.5rem;
-    vertical-align: middle;
+    line-height: 1.2;
+    margin-top: 0.2rem;
 }
 
 .pd-top1-pct {
-    font-size: 1.35rem;
-    font-weight: 800;
-    color: #263814;
-}
-
-.pd-bar-track {
-    width: 100%;
-    height: 12px;
-    background-color: #e6ece0;
-    border-radius: 999px;
-    overflow: hidden;
-}
-
-.pd-bar-track-sm {
-    height: 9px;
-}
-
-.pd-bar-fill-top1 {
-    height: 100%;
-    background-color: #263814;
-    border-radius: 999px;
-}
-
-.pd-bar-fill-alt {
-    height: 100%;
-    background-color: #7cb342;
-    border-radius: 999px;
-}
-
-.pd-alt-item {
-    padding: 0.65rem 0.85rem;
-    border: 1px solid #e7ede1;
-    border-radius: 10px;
-    background-color: #fcfdf9;
-    margin-bottom: 0.55rem;
-}
-
-.pd-alt-item:last-child {
-    margin-bottom: 0;
-}
-
-.pd-alt-row {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 0.5rem;
-    margin-bottom: 0.35rem;
-}
-
-.pd-alt-label {
-    font-size: 0.96rem;
-    font-weight: 600;
-    color: #2c3d1e;
-}
-
-.pd-alt-pct {
-    font-size: 0.95rem;
-    font-weight: 700;
-    color: #4f7a24;
-}
-
-/* ===== Kotak Informasi Penyakit (#c6e86c) ===== */
-.pd-disease-box {
-    background-color: #c6e86c;
-    color: #1c2b0e;
-    border-radius: 14px;
-    padding: 1.35rem 1.55rem;
-    margin-bottom: 1.25rem;
-    border: 1px solid #b5db56;
-}
-
-.pd-disease-header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-    margin-bottom: 0.65rem;
-}
-
-.pd-disease-title {
     font-size: 1.25rem;
-    font-weight: 800;
-    color: #1c2b0e;
-    margin: 0;
-}
-
-.pd-disease-category {
-    background-color: rgba(38, 56, 20, 0.14);
-    color: #1c2b0e;
-    font-size: 0.78rem;
-    font-weight: 700;
-    padding: 0.22rem 0.65rem;
-    border-radius: 999px;
-}
-
-.pd-disease-desc {
-    font-size: 0.96rem;
-    line-height: 1.6;
-    color: #1c2b0e;
-    margin: 0 0 1rem 0;
-}
-
-.pd-disease-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-    gap: 1rem;
-}
-
-.pd-disease-subcard {
-    background-color: rgba(255, 255, 255, 0.45);
-    border-radius: 10px;
-    padding: 0.9rem 1.05rem;
-}
-
-.pd-disease-subcard h4 {
-    margin: 0 0 0.45rem 0;
-    font-size: 0.92rem;
-    font-weight: 800;
-    color: #1c2b0e;
-}
-
-.pd-disease-subcard ul {
-    margin: 0;
-    padding-left: 1.15rem;
-    font-size: 0.89rem;
-    line-height: 1.55;
-    color: #1c2b0e;
-}
-
-.pd-disease-subcard li {
-    margin-bottom: 0.3rem;
-}
-
-/* ===== Grid Kartu Model Pembanding (Top-1) ===== */
-.pd-comp-heading {
-    font-size: 1.12rem;
-    font-weight: 800;
-    color: #1c2b0e;
-    margin: 0.25rem 0 0.85rem 0;
-}
-
-.pd-comp-card {
-    background-color: #ffffff;
-    border: 1px solid #dce3d5;
-    border-radius: 14px;
-    padding: 1rem 1.05rem;
-    height: 100%;
-    min-height: 148px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    box-shadow: 0 2px 6px rgba(28, 43, 14, 0.03);
-}
-
-.pd-comp-card-disabled {
-    background-color: #f8faf5;
-    border: 1px dashed #cdd7c3;
-}
-
-.pd-comp-model-key {
-    font-size: 0.74rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: #5b7049;
-    margin-bottom: 0.12rem;
-}
-
-.pd-comp-model-name {
-    font-size: 0.96rem;
-    font-weight: 800;
-    color: #1c2b0e;
-    margin-bottom: 0.65rem;
-}
-
-.pd-comp-pred-name {
-    font-size: 0.98rem;
     font-weight: 700;
     color: #263814;
-    margin-bottom: 0.25rem;
+    margin-bottom: 1rem;
 }
 
-.pd-comp-pred-pct {
-    font-size: 1.15rem;
-    font-weight: 800;
+.pd-lowconf {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: #8a6a00;
+    margin-left: 0.4rem;
+}
+
+.pd-alt {
+    display: block;
+    font-size: 0.92rem;
+    color: #465738;
+    padding: 0.35rem 0;
+    border-top: 1px solid #e1e7da;
+}
+
+/* ===== Tabel perbandingan S1–S5 ===== */
+.pd-table-wrap {
+    overflow-x: auto;
+}
+
+.pd-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.92rem;
     color: #1c2b0e;
-    margin-bottom: 0.45rem;
 }
 
-.pd-comp-unavailable {
-    font-size: 0.84rem;
+/* Streamlit memberi border penuh pada tabel markdown: sisakan garis antar-baris saja */
+.pd-table,
+.pd-table tr,
+.pd-table th,
+.pd-table td {
+    border: none !important;
+}
+
+.pd-table tr:last-child td {
+    border-bottom: none !important;
+}
+
+[data-testid="stMain"] [data-testid="stExpander"] {
+    margin-top: 0.75rem;
+}
+
+.pd-table th {
+    text-align: left;
     font-weight: 600;
     color: #66755a;
-    background-color: #edf2e6;
-    padding: 0.5rem 0.65rem;
-    border-radius: 8px;
-    line-height: 1.4;
+    border-bottom: 1px solid #cfd8c6 !important;
+    padding: 0.45rem 0.6rem;
 }
 
-/* ===== Empty State & Preview ===== */
-.pd-empty-hero {
-    background-color: #ffffff;
-    border: 1px solid #dce3d5;
-    border-radius: 14px;
-    padding: 2rem 2rem 1.75rem 2rem;
-    margin-bottom: 1.1rem;
+.pd-table td {
+    border-bottom: 1px solid #e1e7da !important;
+    padding: 0.55rem 0.6rem;
+    vertical-align: middle;
 }
 
-.pd-empty-title {
-    font-size: 1.55rem;
-    font-weight: 800;
+.pd-table th:last-child,
+.pd-table td:last-child {
+    width: 34%;
+}
+
+.pd-row-primary td {
+    font-weight: 700;
+    background: #eef5e0;
+}
+
+.pd-row-off td {
+    color: #9aa58f;
+}
+
+.pd-pct {
+    display: inline-block;
+    min-width: 3.4rem;
+}
+
+.pd-bar {
+    display: inline-block;
+    vertical-align: middle;
+    width: calc(100% - 4rem);
+    height: 4px;
+    background-color: #e6ece0;
+    border-radius: 2px;
+}
+
+.pd-bar > div {
+    height: 100%;
+    background-color: #263814;
+    border-radius: 2px;
+}
+
+/* ===== Kartu Model Utama: eyebrow, badge, bar ===== */
+.pd-result-eyebrow {
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: #c6e86c;
+    margin-bottom: 0.15rem;
+}
+
+
+
+
+.pd-rbar {
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+    margin-top: 0.35rem;
+}
+
+.pd-rbar > div {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #a9d14a 0%, #c6e86c 100%);
+}
+
+.pd-result .pd-top1-pct { margin-bottom: 0.2rem; }
+.pd-result .pd-alt { border-top-color: rgba(255, 255, 255, 0.12); }
+.pd-result .pd-alt-row { color: #dfe9cf; }
+.pd-result .pd-alt .pd-rbar > div { background: rgba(198, 232, 108, 0.55); }
+
+/* ===== Kartu info penyakit ===== */
+.pd-disease {
+    background: linear-gradient(180deg, #eef6dc 0%, #e6f0d0 100%);
+    border: 1px solid rgba(38, 56, 20, 0.08);
+    border-radius: 18px;
+    padding: 1.3rem 1.5rem;
+    margin-top: 1.5rem;
+    box-shadow: var(--pd-shadow-sm);
+}
+
+.pd-disease-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+
+.pd-disease-title {
+    font-family: 'Fraunces', Georgia, serif;
+    font-size: 1.35rem;
+    font-weight: 500;
     color: #1c2b0e;
-    margin: 0 0 0.45rem 0;
 }
 
-.pd-empty-lead {
-    font-size: 0.98rem;
-    color: #465738;
-    line-height: 1.6;
-    margin: 0 0 1.25rem 0;
+.pd-disease-local { font-family: 'Source Sans Pro', sans-serif; font-size: 0.95rem; color: #465738; }
+
+.pd-chip-cat {
+    font-size: 0.75rem;
+    font-weight: 700;
+    color: #c6e86c;
+    background: #263814;
+    border-radius: 999px;
+    padding: 0.25rem 0.75rem;
 }
 
-.pd-step-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 0.85rem;
+.pd-disease-desc { font-size: 0.93rem; color: #34491f; margin: 0.6rem 0 1rem 0; line-height: 1.55; }
+
+.pd-disease-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+
+.pd-disease-col {
+    background: rgba(255, 255, 255, 0.65);
+    border-radius: 14px;
+    padding: 0.9rem 1.1rem 0.4rem 1.1rem;
 }
 
-.pd-step-card {
-    background-color: #f7faf2;
-    border: 1px solid #dce3d5;
-    border-radius: 12px;
-    padding: 0.95rem 1rem;
+.pd-disease-sub {
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #263814;
+    margin-bottom: 0.4rem;
 }
 
-.pd-step-num {
+.pd-disease-col ul { margin: 0; padding-left: 1.1rem; }
+.pd-disease-col li { font-size: 0.88rem; color: #34491f; margin-bottom: 0.45rem; line-height: 1.45; }
+
+@media (max-width: 900px) { .pd-disease-grid { grid-template-columns: 1fr; } }
+
+/* ===== Ringkasan sebelum prediksi ===== */
+.pd-summary {
+    background: #ffffff;
+    border: 1px solid rgba(38, 56, 20, 0.06);
+    border-radius: 18px;
+    padding: 1rem 1.3rem;
+    box-shadow: var(--pd-shadow-sm);
+}
+
+.pd-sum-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    font-size: 0.92rem;
+    padding: 0.5rem 0;
+    border-bottom: 1px solid #eef2e9;
+}
+
+.pd-sum-row span:first-child { color: #66755a; }
+.pd-sum-row span:last-child { color: #1c2b0e; font-weight: 600; text-align: right; word-break: break-all; }
+.pd-summary .pd-muted { padding-top: 0.7rem; }
+
+/* ===== Panel progres prediksi ===== */
+.pd-scan {
+    position: relative;
+    border-radius: 18px;
+    overflow: hidden;
+    box-shadow: var(--pd-shadow-md);
+    background: #263814;
+}
+
+.pd-scan img { display: block; width: 100%; height: auto; filter: saturate(0.85) brightness(0.92); }
+
+.pd-scan-grid {
+    position: absolute;
+    inset: 0;
+    background-image:
+        linear-gradient(rgba(198, 232, 108, 0.12) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(198, 232, 108, 0.12) 1px, transparent 1px);
+    background-size: 28px 28px;
+}
+
+.pd-scan-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 70px;
+    background: linear-gradient(180deg, rgba(198, 232, 108, 0) 0%, rgba(198, 232, 108, 0.28) 100%);
+    border-bottom: 2px solid #c6e86c;
+    box-shadow: 0 6px 18px rgba(198, 232, 108, 0.45);
+    animation: pd-scan 1.8s ease-in-out infinite alternate;
+}
+
+@keyframes pd-scan {
+    from { top: -70px; }
+    to { top: calc(100% - 70px); }
+}
+
+.pd-progress {
+    background: linear-gradient(160deg, #3a561f 0%, #1f2e10 100%);
+    border-radius: 18px;
+    padding: 1.4rem 1.5rem 1rem 1.5rem;
+    box-shadow: var(--pd-shadow-md);
+}
+
+.pd-progress-eyebrow {
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: #c6e86c;
+}
+
+.pd-progress-title {
+    font-family: 'Fraunces', Georgia, serif;
+    font-size: 1.5rem;
+    color: #ffffff;
+    margin: 0.2rem 0 0.9rem 0;
+}
+
+.pd-step {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.55rem 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 0.92rem;
+}
+
+.pd-step-dot {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.22);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 26px;
-    height: 26px;
-    border-radius: 999px;
-    background-color: #263814;
-    color: #c6e86c;
-    font-weight: 800;
-    font-size: 0.82rem;
-    margin-bottom: 0.5rem;
-}
-
-.pd-step-title {
-    font-size: 0.94rem;
-    font-weight: 700;
-    color: #1c2b0e;
-    margin: 0 0 0.25rem 0;
-}
-
-.pd-step-desc {
-    font-size: 0.85rem;
-    color: #4c5e3d;
-    line-height: 1.45;
-    margin: 0;
-}
-
-.pd-caption {
-    font-size: 0.84rem;
-    color: #4c5e3d;
-    margin-top: 0.4rem;
-}
-
-.pd-img-card-label {
-    font-size: 0.98rem;
+    font-size: 0.7rem;
     font-weight: 800;
     color: #1c2b0e;
-    margin: 0 0 0.5rem 0;
 }
 
-.pd-meta-pill {
-    display: inline-block;
-    background-color: #eef4e4;
-    color: #263814;
-    border: 1px solid #d5e2c3;
-    border-radius: 999px;
-    padding: 0.2rem 0.65rem;
+.pd-step-label { flex: 1; color: #8fa07c; }
+.pd-step-note { font-size: 0.78rem; color: #8fa07c; }
+
+.pd-step-active .pd-step-dot {
+    border-color: #c6e86c;
+    background: #c6e86c;
+    animation: pd-pulse 1.1s ease-out infinite;
+}
+.pd-step-active .pd-step-label { color: #ffffff; font-weight: 600; }
+.pd-step-active .pd-step-note { color: #c6e86c; }
+
+.pd-step-done .pd-step-dot { border-color: #c6e86c; background: #c6e86c; }
+.pd-step-done .pd-step-dot::after { content: "✓"; }
+.pd-step-done .pd-step-label { color: #dfe9cf; }
+
+.pd-step-skip .pd-step-dot { border-style: dashed; }
+.pd-step-skip .pd-step-label { color: #6f7f5f; text-decoration: line-through; }
+.pd-step-skip .pd-step-note { font-style: italic; }
+
+@keyframes pd-pulse {
+    0% { box-shadow: 0 0 0 0 rgba(198, 232, 108, 0.55); }
+    100% { box-shadow: 0 0 0 9px rgba(198, 232, 108, 0); }
+}
+
+/* ===== Tombol toggle sidebar: ikon panel + tooltip (Ctrl+B) ===== */
+[data-testid="stSidebarCollapseButton"] button,
+[data-testid="stExpandSidebarButton"] {
+    position: relative;
+    width: 34px !important;
+    height: 34px !important;
+    border-radius: 9px !important;
+    display: inline-flex !important;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.15s ease;
+}
+
+[data-testid="stSidebarCollapseButton"] button { background: rgba(255, 255, 255, 0.08) !important; color: #ffffff; }
+[data-testid="stSidebarCollapseButton"] button:hover { background: rgba(255, 255, 255, 0.16) !important; }
+[data-testid="stExpandSidebarButton"] { background: #263814 !important; color: #ffffff; box-shadow: var(--pd-shadow-sm); }
+[data-testid="stExpandSidebarButton"]:hover { background: #34491f !important; }
+
+[data-testid="stSidebarCollapseButton"] button > *,
+[data-testid="stExpandSidebarButton"] > * {
+    display: none !important;
+}
+
+/* ===== Transisi masuk: kartu naik pelan berurutan, bar terisi dari nol ===== */
+@keyframes pd-rise {
+    from { opacity: 0; transform: translateY(14px); }
+    to { opacity: 1; transform: none; }
+}
+@keyframes pd-fill { from { width: 0; } }
+.pd-result, .pd-disease, .pd-table-wrap, .pd-summary, .pd-progress, .pd-scan,
+[data-testid="stMain"] [data-testid="stImage"] {
+    animation: pd-rise 0.55s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+[data-testid="stMain"] [data-testid="stColumn"]:nth-child(2) [data-testid="stImage"] { animation-delay: 0.08s; }
+.pd-result { animation-delay: 0.16s; }
+.pd-disease { animation-delay: 0.28s; }
+.pd-table-wrap { animation-delay: 0.38s; }
+.pd-summary { animation-delay: 0.08s; }
+.pd-rbar > div, .pd-bar > div { animation: pd-fill 0.9s cubic-bezier(0.2, 0.7, 0.2, 1) 0.35s both; }
+.pd-table tr:has(td) { animation: pd-rise 0.45s ease both; }
+.pd-table tr:nth-child(2) { animation-delay: 0.44s; }
+.pd-table tr:nth-child(3) { animation-delay: 0.50s; }
+.pd-table tr:nth-child(4) { animation-delay: 0.56s; }
+.pd-table tr:nth-child(5) { animation-delay: 0.62s; }
+.pd-table tr:nth-child(6) { animation-delay: 0.68s; }
+@media (prefers-reduced-motion: reduce) {
+    .pd-result, .pd-disease, .pd-table-wrap, .pd-summary, .pd-progress, .pd-scan,
+    [data-testid="stMain"] [data-testid="stImage"], .pd-rbar > div, .pd-bar > div, .pd-table tr {
+        animation: none !important;
+    }
+}
+
+/* Selama panel progres tampil, sembunyikan sisa elemen preview yang basi */
+[data-testid="stMain"]:has(.pd-progress) [data-stale="true"] { display: none !important; }
+
+/* Ikon: persegi panjang membulat dengan panel kiri terisi */
+[data-testid="stSidebarCollapseButton"] button::before,
+[data-testid="stExpandSidebarButton"]::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 17px;
+    height: 14px;
+    border: 1.8px solid currentColor;
+    border-radius: 4px;
+    background: linear-gradient(90deg, currentColor 0 38%, transparent 38%);
+    box-sizing: border-box;
+}
+
+/* Tooltip */
+[data-testid="stSidebarCollapseButton"] button::after,
+[data-testid="stExpandSidebarButton"]::after {
+    content: "Toggle sidebar (Ctrl+B)";
+    position: absolute;
+    top: calc(100% + 8px);
+    white-space: nowrap;
     font-size: 0.8rem;
-    font-weight: 600;
-    margin-right: 0.4rem;
-    margin-bottom: 0.35rem;
+    font-weight: 500;
+    color: #1c2b0e;
+    background: #ffffff;
+    border-radius: 9px;
+    padding: 0.4rem 0.7rem;
+    box-shadow: 0 6px 20px -6px rgba(28, 43, 14, 0.35);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-3px);
+    transition: opacity 0.15s ease, transform 0.15s ease;
+    z-index: 1000;
+}
+
+[data-testid="stSidebarCollapseButton"] button::after { right: 0; }
+[data-testid="stExpandSidebarButton"]::after { left: 0; }
+
+[data-testid="stSidebarCollapseButton"] button:hover::after,
+[data-testid="stExpandSidebarButton"]:hover::after {
+    opacity: 1;
+    transform: translateY(0);
 }
 </style>
-        """,
+        """.replace("</style>", landing_css() + "</style>"),
         unsafe_allow_html=True,
     )
 
 
-def _render_html(markup: str) -> None:
-    """Merender HTML via st.markdown tanpa baris kosong/indentasi agar tidak terbaca sebagai code block."""
-    cleaned = "\n".join(line.strip() for line in markup.splitlines() if line.strip())
-    st.markdown(cleaned, unsafe_allow_html=True)
+HERO_URL = "app/static/hero.jpg"
+
+
+def landing_css() -> str:
+    """Gaya konten pembuka. Ikut blok gaya global agar tidak basi; tata letak di-scope lewat :has."""
+    return """
+/* Aturan tata letak hanya aktif selama hero landing tampil (bukan sisa basi) */
+[data-testid="stMainBlockContainer"]:has([data-stale="false"] .ld-hero) {
+    padding: 0 !important;
+    max-width: 100% !important;
+}
+/* Blok <style> tersembunyi tetap dapat jarak 16px; nolkan agar hero menempel ke atas */
+[data-testid="stMainBlockContainer"]:has([data-stale="false"] .ld-hero) [data-testid="stVerticalBlock"] { gap: 0 !important; }
+/* Begitu foto diunggah, landing lama langsung disembunyikan (tidak tampil pudar tanpa gaya) */
+[data-stale="true"]:has(.ld) { display: none !important; }
+.ld { color: #1c2b0e; }
+.ld em { font-style: italic; }
+.ld a { text-decoration: none !important; }
+
+/* Hero selebar area utama, menempel ke atas, memudar ke latar di bawah */
+.ld-hero {
+    position: relative;
+    min-height: 100vh;
+    min-height: 100svh;
+    background-color: #263814;
+    background-size: cover;
+    background-position: center 35%;
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+}
+.ld-hero::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background:
+        linear-gradient(90deg, rgba(18, 28, 8, 0.62) 0%, rgba(18, 28, 8, 0.15) 60%, rgba(18, 28, 8, 0) 100%),
+        linear-gradient(180deg, rgba(18, 28, 8, 0.35) 0%, rgba(18, 28, 8, 0) 30%);
+    /* Overlay gelap ikut memudar ke bawah agar tidak menyisakan garis di tepi */
+    -webkit-mask-image: linear-gradient(180deg, #000 55%, transparent 88%);
+    mask-image: linear-gradient(180deg, #000 55%, transparent 88%);
+}
+.ld-hero::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 45%;
+    background: linear-gradient(180deg, rgba(244, 246, 240, 0) 0%, rgba(244, 246, 240, 0.6) 50%, #f4f6f0 85%);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 60%);
+    mask-image: linear-gradient(180deg, transparent 0%, #000 60%);
+}
+.ld-hero-inner {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 0 3rem 14vh 3rem;
+}
+.ld-eyebrow {
+    display: inline-block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: #c6e86c;
+    margin-bottom: 1rem;
+}
+.ld-eyebrow-dark { color: #66755a; }
+.ld-title {
+    max-width: 900px;
+    font-family: 'Fraunces', Georgia, serif !important;
+    font-size: clamp(2.4rem, 4.6vw, 4rem) !important;
+    font-weight: 500 !important;
+    line-height: 1.03 !important;
+    letter-spacing: -0.02em;
+    color: #ffffff !important;
+    padding: 0 !important;
+    margin: 0 0 1.1rem 0 !important;
+}
+.ld-title em { color: #dfe9cf; font-weight: 400; }
+.ld-sub { font-size: 1.02rem; color: rgba(255, 255, 255, 0.82); max-width: 540px; margin-bottom: 1.8rem; }
+.ld-ctas { display: flex; gap: 1.25rem; align-items: center; flex-wrap: wrap; }
+.ld-hint { color: #c6e86c; font-weight: 600; font-size: 0.95rem; }
+.ld-pill {
+    display: inline-block;
+    border-radius: 999px;
+    padding: 0.7rem 1.35rem;
+    font-weight: 600;
+    font-size: 0.92rem;
+    transition: background-color 0.15s ease;
+}
+.ld-pill-ghost {
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    color: #ffffff !important;
+    background: rgba(255, 255, 255, 0.06);
+    backdrop-filter: blur(6px);
+}
+.ld-pill-ghost:hover { background: rgba(255, 255, 255, 0.16); }
+
+.ld-section { max-width: 1200px; margin: 0 auto; padding: 4rem 3rem 0 3rem; }
+.ld-hero + .ld-section { padding-top: 1rem; }
+.ld-head { display: grid; grid-template-columns: 1.1fr 1fr; gap: 2rem; align-items: end; margin-bottom: 2rem; }
+.ld-h2 {
+    font-family: 'Fraunces', Georgia, serif !important;
+    font-size: clamp(1.9rem, 3.2vw, 2.7rem) !important;
+    font-weight: 500 !important;
+    line-height: 1.05 !important;
+    letter-spacing: -0.01em;
+    color: #1c2b0e !important;
+    padding: 0 !important;
+    margin: 0 !important;
+}
+.ld-h2 em { color: #66755a; font-weight: 400; }
+.ld-lead { font-size: 0.97rem; color: #465738; max-width: 440px; }
+
+.ld-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.9rem; }
+.ld-card {
+    background: linear-gradient(180deg, #ffffff 0%, #fbfcf8 100%);
+    border: 1px solid rgba(38, 56, 20, 0.06);
+    border-radius: 20px;
+    padding: 1.3rem 1.2rem;
+    display: flex;
+    flex-direction: column;
+    min-height: 220px;
+    box-shadow: var(--pd-shadow-sm);
+    transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+.ld-card:hover { transform: translateY(-3px); box-shadow: var(--pd-shadow-md); }
+.ld-card-key {
+    display: inline-block;
+    align-self: flex-start;
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: #263814;
+    background: #eaf0e2;
+    border-radius: 999px;
+    padding: 0.2rem 0.65rem;
+    margin-bottom: 1rem;
+}
+.ld-card-model { font-weight: 700; font-size: 1rem; color: #1c2b0e; }
+.ld-card-note { font-size: 0.84rem; color: #66755a; margin-top: 0.35rem; flex-grow: 1; }
+.ld-card-acc { font-family: 'Fraunces', Georgia, serif; font-size: 1.8rem; font-weight: 500; color: #263814; margin-top: 1rem; }
+.ld-card-best {
+    background: linear-gradient(160deg, #3a561f 0%, #22330f 100%);
+    border-color: transparent;
+    box-shadow: var(--pd-shadow-md);
+}
+.ld-card-best .ld-card-key { background: #c6e86c; }
+.ld-card-best .ld-card-model { color: #ffffff; }
+.ld-card-best .ld-card-note { color: #b9c7a6; }
+.ld-card-best .ld-card-acc { color: #c6e86c; }
+
+.ld-table-wrap {
+    background: #ffffff;
+    border: 1px solid rgba(38, 56, 20, 0.06);
+    border-radius: 20px;
+    padding: 0.5rem 1.3rem;
+    overflow-x: auto;
+    box-shadow: var(--pd-shadow-sm);
+}
+.ld-table { width: 100%; border-collapse: collapse; font-size: 0.94rem; }
+.ld-table, .ld-table tr, .ld-table th, .ld-table td { border: none !important; }
+.ld-table th {
+    text-align: left;
+    font-weight: 600;
+    font-size: 0.8rem;
+    color: #66755a;
+    padding: 0.85rem 0.6rem;
+    border-bottom: 1px solid #dfe6d6 !important;
+}
+.ld-table td { padding: 0.8rem 0.6rem; border-bottom: 1px solid #eef2e9 !important; }
+.ld-table tr:last-child td { border-bottom: none !important; }
+.ld-row-best td { font-weight: 700; background: linear-gradient(90deg, #eef5e2 0%, #f6f9f1 100%); }
+.ld-foot { text-align: center; font-size: 0.8rem; color: #66755a; padding: 3rem 0 2rem 0; }
+
+@media (max-width: 1100px) {
+    .ld-hero-inner { padding: 0 1.5rem 14vh 1.5rem; }
+    .ld-section { padding: 3rem 1.5rem 0 1.5rem; }
+    .ld-head { grid-template-columns: 1fr; }
+    .ld-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+"""
 
 
 def load_uploaded_image(uploaded_file: Any) -> Image.Image:
@@ -628,78 +883,80 @@ def load_uploaded_image(uploaded_file: Any) -> Image.Image:
     return image.convert("RGB")
 
 
+def _parse_age(raw: str) -> Tuple[int, Optional[str]]:
+    """Mengubah input teks umur menjadi int. Mengembalikan (umur, pesan_error_atau_None)."""
+    text = (raw or "").strip()
+    if not text:
+        return AGE_DEFAULT, "Umur tanaman wajib diisi."
+    if not text.isdigit():
+        return AGE_DEFAULT, "Umur tanaman harus berupa bilangan bulat positif (mis. 60)."
+    age = int(text)
+    if age <= 0:
+        return AGE_DEFAULT, "Umur tanaman harus lebih dari 0 hari."
+    return age, None
+
+
+# Pintasan Ctrl/Cmd+B untuk membuka/menutup sidebar. Skrip jalan di iframe komponen
+# (same-origin) lalu memasang listener sekali saja di dokumen induk.
+_SIDEBAR_SHORTCUT_JS = """
+<script>
+const doc = window.parent.document;
+if (!doc.__pdSidebarShortcut) {
+  doc.__pdSidebarShortcut = true;
+  doc.addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== "b" || e.altKey || e.shiftKey) return;
+    const t = e.target;
+    if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
+    const btn = doc.querySelector('[data-testid="stSidebarCollapseButton"] button')
+      || doc.querySelector('[data-testid="stExpandSidebarButton"]');
+    if (btn) { e.preventDefault(); btn.click(); }
+  });
+}
+</script>
+"""
+
+
 def render_sidebar() -> Dict[str, Any]:
-    """Merender sidebar kiri sesuai urutan komponen pada spesifikasi."""
+    """Sidebar: unggah foto, mode, metadata (hanya mode Citra + metadata), tombol Prediksi."""
     with st.sidebar:
-        # 1. Header Sidebar
-        st.markdown(
-            """
-<div class="sidebar-brand">
-    <p class="sidebar-brand-title">Paddy Doctor</p>
-    <p class="sidebar-brand-subtitle">Klasifikasi penyakit daun padi</p>
-</div>
-            """,
-            unsafe_allow_html=True,
-        )
+        st.markdown('<div class="sidebar-brand-title">🌾 Paddy Doctor</div>', unsafe_allow_html=True)
 
-        # 2. Input Citra (Wajib)
-        st.markdown('<p class="sidebar-section-label">1. Input Citra (Wajib)</p>', unsafe_allow_html=True)
-        uploaded_file = st.file_uploader(
-            "Unggah foto daun padi",
-            type=["jpg", "jpeg", "png"],
-            help="Format yang didukung: JPG, JPEG, atau PNG.",
-        )
-
-        # 3. Input Metadata (Opsional & Modular)
-        st.markdown('<p class="sidebar-section-label">2. Mode & Metadata</p>', unsafe_allow_html=True)
-        mode = st.radio(
-            "Mode Prediksi",
-            options=PREDICTION_MODES,
-            index=0,
-            help=(
-                "Pilih 'Citra' untuk inferensi berbasis gambar saja (Model Utama sementara: S2 — ResNet-50), "
-                "atau 'Citra + metadata' untuk menyertakan varietas dan umur tanaman "
-                "(Model Utama: S4 — Fusi Multimodal / S5 — Ensemble Heterogen)."
-            ),
-        )
+        uploaded_file = st.file_uploader("Foto daun", type=["jpg", "jpeg", "png"])
+        mode = st.radio("Mode", options=PREDICTION_MODES, index=0)
 
         metadata_disabled = mode == MODE_IMAGE_ONLY
-        variety = st.selectbox(
-            "Varietas",
-            options=VARIETIES,
-            index=0,
-            disabled=metadata_disabled,
-        )
-        age = st.slider(
-            "Umur tanaman (hari)",
-            min_value=AGE_MIN,
-            max_value=AGE_MAX,
-            value=AGE_DEFAULT,
-            disabled=metadata_disabled,
-        )
+        variety = st.session_state.get("saved_variety", VARIETIES[0])
+        age_raw = st.session_state.get("saved_age_raw", str(AGE_DEFAULT))
+        age, age_error = _parse_age(age_raw)
+        if not metadata_disabled:
+            # Nilai metadata disimpan di session_state agar tidak hilang saat mode diganti
+            # (Streamlit menghapus state widget yang tidak dirender).
+            if "variety_input" not in st.session_state:
+                st.session_state["variety_input"] = variety
+            if "age_input" not in st.session_state:
+                st.session_state["age_input"] = age_raw
+            variety = st.selectbox("Varietas", options=VARIETIES, key="variety_input")
+            age_raw = st.text_input("Umur tanaman (hari)", key="age_input")
+            st.session_state["saved_variety"] = variety
+            st.session_state["saved_age_raw"] = age_raw
+            age, age_error = _parse_age(age_raw)
+            if age_error:
+                st.markdown(
+                    f'<div class="sidebar-error">{html.escape(age_error)}</div>',
+                    unsafe_allow_html=True,
+                )
+            elif not (AGE_MIN <= age <= AGE_MAX):
+                st.markdown(
+                    f'<div class="sidebar-warning">Di luar rentang data latih ({AGE_MIN}–{AGE_MAX} hari).</div>',
+                    unsafe_allow_html=True,
+                )
 
-        # 4. Tombol Aksi
         predict_clicked = st.button(
             "Prediksi",
             width="stretch",
-            disabled=uploaded_file is None,
+            disabled=uploaded_file is None or (not metadata_disabled and age_error is not None),
         )
-
-        if uploaded_file is None:
-            st.markdown(
-                '<div class="sidebar-hint">Unggah citra daun padi terlebih dahulu untuk mengaktifkan tombol <strong>Prediksi</strong>.</div>',
-                unsafe_allow_html=True,
-            )
-        elif metadata_disabled:
-            st.markdown(
-                '<div class="sidebar-hint">Mode <strong>Citra</strong> aktif: input varietas &amp; umur dinonaktifkan dan tidak dikirim ke pipeline inferensi.</div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            st.markdown(
-                f'<div class="sidebar-hint">Mode <strong>Citra + metadata</strong> aktif: varietas <strong>{html.escape(variety)}</strong>, umur <strong>{age} hari</strong>.</div>',
-                unsafe_allow_html=True,
-            )
+        components.html(_SIDEBAR_SHORTCUT_JS, height=0)
 
     metadata = None if metadata_disabled else {"variety": variety, "age": int(age)}
 
@@ -711,297 +968,100 @@ def render_sidebar() -> Dict[str, Any]:
     }
 
 
-def render_empty_state(mode: str) -> None:
-    """Menampilkan panduan singkat saat belum ada citra yang diunggah."""
-    primary_key = get_primary_model_key(mode)
-    primary_spec = MODEL_REGISTRY[primary_key]
-
-    real_keys = [k for k in MODEL_REGISTRY if (not USE_DUMMY_MODEL) and has_real_weight(k)]
-    if real_keys:
-        status_badge = (
-            f'<span class="pd-badge pd-badge-mode">'
-            f'Model Asli Aktif ({len(real_keys)}/{len(MODEL_REGISTRY)}: {", ".join(real_keys)})'
-            f'</span>'
-        )
-    else:
-        status_badge = '<span class="pd-badge pd-badge-dummy">Mode Placeholder (Dummy Model Aktif)</span>'
-
-    _render_html(
-        f"""
-<div class="pd-empty-hero">
-    <div class="pd-section-header">
-        <p class="pd-empty-title">Selamat datang di Paddy Doctor</p>
-        <div class="pd-badges">
-            <span class="pd-badge pd-badge-mode">Model Utama: {html.escape(primary_spec.display_name)}</span>
-            {status_badge}
-        </div>
-    </div>
-    <p class="pd-empty-lead">
-        Aplikasi klasifikasi <strong>10 kelas penyakit daun padi</strong> lengkap dengan visualisasi
-        <strong>Grad-CAM</strong>, ringkasan gejala &amp; saran penanganan awal, serta perbandingan prediksi
-        lintas skenario model (<strong>S1–S5</strong>).
-    </p>
-    <div class="pd-step-grid">
-        <div class="pd-step-card">
-            <div class="pd-step-num">1</div>
-            <p class="pd-step-title">Unggah Citra Daun</p>
-            <p class="pd-step-desc">Pilih foto daun padi berformat JPG, JPEG, atau PNG melalui panel sidebar di sebelah kiri.</p>
-        </div>
-        <div class="pd-step-card">
-            <div class="pd-step-num">2</div>
-            <p class="pd-step-title">Pilih Mode Prediksi</p>
-            <p class="pd-step-desc">Gunakan mode <strong>Citra</strong> saja atau aktifkan <strong>Citra + metadata</strong> (varietas &amp; umur tanaman).</p>
-        </div>
-        <div class="pd-step-card">
-            <div class="pd-step-num">3</div>
-            <p class="pd-step-title">Klik Tombol Prediksi</p>
-            <p class="pd-step-desc">Lihat peta fokus Grad-CAM, hasil Top-3 Model Utama, info penyakit, dan perbandingan model lainnya.</p>
-        </div>
-    </div>
-</div>
-        """
-    )
-
-    # Ringkasan singkat 5 skenario yang terdaftar
-    scenario_pills = "".join(
-        f'<span class="pd-meta-pill"><strong>{html.escape(spec.key)}</strong> · {html.escape(spec.name)} '
-        f'({"Asli" if ((not USE_DUMMY_MODEL) and has_real_weight(spec.key)) else "Dummy"})</span>'
-        for spec in MODEL_REGISTRY.values()
-    )
-    _render_html(
-        f"""
-<div class="pd-card">
-    <p class="pd-card-title">Skenario Model Terdaftar (S1–S5)</p>
-    <div>{scenario_pills}</div>
-</div>
-        """
-    )
+def render_empty_state() -> None:
+    """Belum ada foto: hero + rekap hasil deck. Hilang begitu foto diunggah."""
+    st.markdown(landing_html(HERO_URL), unsafe_allow_html=True)
 
 
-def render_preview_state(
-    image: Image.Image,
-    filename: str,
-    mode: str,
-    metadata: Optional[Dict[str, Any]],
-) -> None:
-    """Menampilkan preview citra input sebelum tombol Prediksi diklik."""
-    primary_spec = MODEL_REGISTRY[get_primary_model_key(mode)]
-    meta_pills = [
-        f'<span class="pd-meta-pill">Mode: {html.escape(mode)}</span>',
-        f'<span class="pd-meta-pill">Model Utama: {html.escape(primary_spec.display_name)}</span>',
-        f'<span class="pd-meta-pill">Ukuran: {image.width} × {image.height} px</span>',
-    ]
-    if metadata is not None:
-        meta_pills.append(
-            f'<span class="pd-meta-pill">Varietas: {html.escape(str(metadata["variety"]))}</span>'
-        )
-        meta_pills.append(
-            f'<span class="pd-meta-pill">Umur: {int(metadata["age"])} hari</span>'
-        )
-
-    col_left, col_right = st.columns([1.15, 1.0], gap="large")
-    with col_left:
-        with st.container(border=True):
-            st.markdown('<p class="pd-img-card-label">Preview Citra Input</p>', unsafe_allow_html=True)
-            st.image(image, width="stretch")
-            st.markdown(
-                f'<p class="pd-caption">File: <strong>{html.escape(filename)}</strong></p>',
-                unsafe_allow_html=True,
-            )
-
-    with col_right:
-        _render_html(
-            f"""
-<div class="pd-card">
-    <p class="pd-card-title">Citra siap dianalisis</p>
-    <p style="font-size:0.95rem; color:#465738; line-height:1.6; margin-bottom:0.9rem;">
-        Konfigurasi inferensi saat ini sudah siap. Klik tombol <strong>Prediksi</strong> pada sidebar kiri
-        untuk menjalankan analisis penyakit daun padi dan menghasilkan visualisasi Grad-CAM.
-    </p>
-    <div>{"".join(meta_pills)}</div>
-</div>
-            """
-        )
-
-
-def render_image_and_gradcam_row(
-    input_image: Image.Image,
-    gradcam_image: Image.Image,
-) -> None:
-    """Baris 1 — Visualisasi Citra (2 kolom sejajar: Citra input & Grad-CAM)."""
-    col_img, col_cam = st.columns(2, gap="medium")
-
+def render_preview_state(image: Image.Image, filename: str, mode: str, metadata: Optional[Dict[str, Any]]) -> None:
+    """Citra sudah diunggah, belum diprediksi: foto + ringkasan file/mode/metadata."""
+    col_img, col_sum = st.columns([1, 1.2], gap="large")
     with col_img:
-        with st.container(border=True):
-            st.markdown('<p class="pd-img-card-label">Citra input</p>', unsafe_allow_html=True)
-            st.image(input_image, width="stretch")
-            st.markdown(
-                f'<p class="pd-caption">Resolusi citra: {input_image.width} × {input_image.height} px</p>',
-                unsafe_allow_html=True,
-            )
-
-    with col_cam:
-        with st.container(border=True):
-            st.markdown('<p class="pd-img-card-label">Grad-CAM</p>', unsafe_allow_html=True)
-            st.image(gradcam_image, width="stretch")
-            st.markdown(
-                '<p class="pd-caption">Grad-CAM: area yang paling mempengaruhi prediksi</p>',
-                unsafe_allow_html=True,
-            )
+        st.image(image, width="stretch")
+        st.caption(f"Resolusi citra: {image.width} × {image.height} px")
+    with col_sum:
+        st.markdown(preview_summary_html(filename, mode, metadata), unsafe_allow_html=True)
 
 
-def render_primary_model_row(bundle: InferenceBundle) -> None:
-    """Baris 2 — Model Utama (Tampil Besar — Top-3 Kelas)."""
-    primary = bundle.primary
-    top_preds = primary.top_predictions
-    top1 = top_preds[0]
-    alternatives = top_preds[1:3]
+def _image_data_uri(image: Image.Image, max_side: int = 480) -> str:
+    thumb = image.copy()
+    thumb.thumbnail((max_side, max_side))
+    buf = io.BytesIO()
+    thumb.save(buf, format="JPEG", quality=80)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
-    badges = [f'<span class="pd-badge pd-badge-mode">Mode: {html.escape(bundle.mode)}</span>']
-    if bundle.metadata_used is not None:
-        v = html.escape(str(bundle.metadata_used["variety"]))
-        a = int(bundle.metadata_used["age"])
-        badges.append(f'<span class="pd-badge pd-badge-mode">{v} · {a} hari</span>')
-    badges.append(
-        '<span class="pd-badge pd-badge-dummy">Mode Dummy (bobot belum ada)</span>'
-        if bundle.is_dummy
-        else '<span class="pd-badge pd-badge-mode">Model Asli</span>'
-    )
-    badges_html = "".join(badges)
 
-    top1_pct = top1.probability * 100.0
-    alt_html_parts = []
-    for rank, pred in enumerate(alternatives, start=2):
-        pct = pred.probability * 100.0
-        alt_html_parts.append(
-            f"""
-<div class="pd-alt-item">
-    <div class="pd-alt-row">
-        <span class="pd-alt-label">#{rank} &nbsp;{html.escape(pred.display_name)}</span>
-        <span class="pd-alt-pct">{pct:.1f}%</span>
-    </div>
-    <div class="pd-bar-track pd-bar-track-sm">
-        <div class="pd-bar-fill-alt" style="width: {min(100.0, max(0.0, pct)):.2f}%;"></div>
-    </div>
-</div>
-            """.strip()
+def run_prediction_with_progress(
+    image: Image.Image, mode: str, metadata: Optional[Dict[str, Any]]
+) -> Tuple[InferenceBundle, Image.Image]:
+    """Menjalankan prediksi sambil menampilkan panel progres langsung (foto dipindai + tahap S1–S5)."""
+    keys = sorted(MODEL_REGISTRY)
+    labels = {k: MODEL_REGISTRY[k].display_name for k in keys}
+    labels["CAM"] = "Grad-CAM"
+    status = {k: "pending" for k in [*keys, "CAM"]}
+
+    area = st.empty()
+    with area.container():
+        col_img, col_steps = st.columns([1, 1.2], gap="large")
+        with col_img:
+            st.markdown(scan_image_html(_image_data_uri(image)), unsafe_allow_html=True)
+        with col_steps:
+            steps_box = st.empty()
+
+    def draw() -> None:
+        steps_box.markdown(
+            progress_steps_html([(labels[k], status[k]) for k in [*keys, "CAM"]]),
+            unsafe_allow_html=True,
         )
 
-    _render_html(
-        f"""
-<div class="pd-card" style="margin-top: 1rem;">
-    <div class="pd-section-header">
-        <div>
-            <div style="font-size:0.78rem; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:#5b7049; margin-bottom:0.15rem;">
-                Model Utama — Top-3 Prediksi
-            </div>
-            <p class="pd-section-title">{html.escape(primary.spec.display_name)}</p>
-        </div>
-        <div class="pd-badges">{badges_html}</div>
-    </div>
-    <div class="pd-top1-box">
-        <div class="pd-top1-row">
-            <span class="pd-top1-label">
-                <span class="pd-top1-rank">TOP-1</span>{html.escape(top1.display_name)}
-            </span>
-            <span class="pd-top1-pct">{top1_pct:.1f}%</span>
-        </div>
-        <div class="pd-bar-track">
-            <div class="pd-bar-fill-top1" style="width: {min(100.0, max(0.0, top1_pct)):.2f}%;"></div>
-        </div>
-    </div>
-    {"".join(alt_html_parts)}
-</div>
-        """
+    def on_progress(key: str, state: str) -> None:
+        status[key] = "active" if state == "start" else state
+        draw()
+
+    draw()
+    bundle = run_inference_pipeline(
+        image=image, mode=mode, metadata=metadata, use_dummy=USE_DUMMY_MODEL, on_progress=on_progress
     )
-
-
-def render_disease_info_row(top1_class_name: str) -> None:
-    """Baris 3 — Kotak Informasi Penyakit berwarna hijau limau (#c6e86c)."""
-    info = get_disease_info(top1_class_name)
-    symptoms_li = "".join(f"<li>{html.escape(item)}</li>" for item in info["symptoms"])
-    treatment_li = "".join(f"<li>{html.escape(item)}</li>" for item in info["treatment"])
-
-    title_text = info["name"]
-    local_name = info.get("local_name", "")
-    subtitle = (
-        f' <span style="font-weight:600; opacity:0.82;">({html.escape(local_name)})</span>'
-        if local_name and local_name.lower() != title_text.lower()
-        else ""
+    on_progress("CAM", "start")
+    top1_class_idx = (
+        CLASS_NAMES.index(bundle.primary.top1.class_name) if bundle.primary.top1 is not None else None
     )
-
-    _render_html(
-        f"""
-<div class="pd-disease-box">
-    <div class="pd-disease-header">
-        <p class="pd-disease-title">Tentang {html.escape(title_text)}{subtitle}</p>
-        <span class="pd-disease-category">{html.escape(info["category"])}</span>
-    </div>
-    <p class="pd-disease-desc">{html.escape(info["description"])}</p>
-    <div class="pd-disease-grid">
-        <div class="pd-disease-subcard">
-            <h4>Gejala Khas</h4>
-            <ul>{symptoms_li}</ul>
-        </div>
-        <div class="pd-disease-subcard">
-            <h4>Saran Penanganan Awal</h4>
-            <ul>{treatment_li}</ul>
-        </div>
-    </div>
-</div>
-        """
+    gradcam_img = generate_gradcam(
+        image=image, model_key=GRADCAM_MODEL_KEY, target_class_idx=top1_class_idx, use_dummy=USE_DUMMY_MODEL
     )
+    on_progress("CAM", "done")
+    area.empty()
+    return bundle, gradcam_img
 
 
-def render_comparison_models_row(comparisons: list[ModelPredictionResult]) -> None:
-    """Baris 4 — Model Pembanding (Grid Kartu Dinamis — Top-1 Masing-Masing)."""
-    st.markdown(
-        '<p class="pd-comp-heading">Perbandingan Model Lain (Top-1)</p>',
-        unsafe_allow_html=True,
-    )
+def render_results(input_image: Image.Image, gradcam_image: Image.Image, bundle: InferenceBundle) -> None:
+    """Hasil: citra | Grad-CAM | Model Utama, kartu info penyakit, lalu tabel S1–S5."""
+    top1 = bundle.primary.top1
+    low_confidence = top1 is not None and is_low_confidence(top1.probability)
 
-    if not comparisons:
-        return
+    col_img, col_cam, col_result = st.columns([1, 1, 1.25], gap="medium")
+    with col_img:
+        st.image(input_image, width="stretch")
+        st.caption(f"Citra input · {input_image.width} × {input_image.height} px")
+    with col_cam:
+        st.image(gradcam_image, width="stretch")
+        st.caption("Grad-CAM · area yang paling memengaruhi prediksi")
+    with col_result:
+        st.markdown(
+            primary_result_html(bundle.primary, low_confidence),
+            unsafe_allow_html=True,
+        )
 
-    cols = st.columns(len(comparisons), gap="medium")
-    for col, result in zip(cols, comparisons):
-        with col:
-            if result.available and result.top1 is not None:
-                pct = result.top1.probability * 100.0
-                source_tag = "Dummy" if result.is_dummy else "Asli"
-                _render_html(
-                    f"""
-<div class="pd-comp-card">
-    <div>
-        <div class="pd-comp-model-key">{html.escape(result.spec.key)} · {source_tag}</div>
-        <div class="pd-comp-model-name">{html.escape(result.spec.name)}</div>
-    </div>
-    <div>
-        <div class="pd-comp-pred-name">{html.escape(result.top1.display_name)}</div>
-        <div class="pd-comp-pred-pct">{pct:.1f}%</div>
-        <div class="pd-bar-track pd-bar-track-sm">
-            <div class="pd-bar-fill-alt" style="width: {min(100.0, max(0.0, pct)):.2f}%;"></div>
-        </div>
-    </div>
-</div>
-                    """
-                )
-            else:
-                reason = result.unavailable_reason or "Membutuhkan mode Citra + metadata"
-                _render_html(
-                    f"""
-<div class="pd-comp-card pd-comp-card-disabled">
-    <div>
-        <div class="pd-comp-model-key">{html.escape(result.spec.key)}</div>
-        <div class="pd-comp-model-name">{html.escape(result.spec.name)}</div>
-    </div>
-    <div class="pd-comp-unavailable">{html.escape(reason)}</div>
-</div>
-                    """
-                )
+    if top1 is not None:
+        st.markdown(disease_info_html(get_disease_info(top1.class_name)), unsafe_allow_html=True)
+
+    st.markdown('<div class="pd-h2">Perbandingan model</div>', unsafe_allow_html=True)
+    st.markdown(comparison_table_html(bundle.primary, bundle.comparisons), unsafe_allow_html=True)
 
 
 def main() -> None:
+    # Panaskan torch & model di belakang layar sejak kunjungan pertama (sekali per server)
+    start_warmup()
     inject_custom_css()
     sidebar_state = render_sidebar()
 
@@ -1015,7 +1075,8 @@ def main() -> None:
         st.session_state.pop("last_file_id", None)
         st.session_state.pop("prediction_result", None)
         st.session_state.pop("gradcam_image", None)
-        render_empty_state(mode=mode)
+        st.session_state.pop("prediction_cache", None)
+        render_empty_state()
         return
 
     file_id = f"{uploaded_file.name}:{uploaded_file.size}"
@@ -1023,6 +1084,8 @@ def main() -> None:
         st.session_state["last_file_id"] = file_id
         st.session_state.pop("prediction_result", None)
         st.session_state.pop("gradcam_image", None)
+        # Cache hasil hanya berlaku untuk satu foto agar memori sesi tidak menumpuk
+        st.session_state["prediction_cache"] = {}
 
     try:
         input_image = load_uploaded_image(uploaded_file)
@@ -1031,47 +1094,23 @@ def main() -> None:
         return
 
     if predict_clicked:
-        with st.spinner("Menjalankan klasifikasi dan membuat visualisasi Grad-CAM..."):
-            bundle = run_inference_pipeline(
-                image=input_image,
-                mode=mode,
-                metadata=metadata,
-                use_dummy=USE_DUMMY_MODEL,
-            )
-            top1_class_idx = (
-                CLASS_NAMES.index(bundle.primary.top1.class_name)
-                if bundle.primary.top1 is not None
-                else None
-            )
-            gradcam_img = generate_gradcam(
-                image=input_image,
-                model_key=GRADCAM_MODEL_KEY,
-                target_class_idx=top1_class_idx,
-                use_dummy=USE_DUMMY_MODEL,
-            )
+        cache: Dict[tuple, Tuple[InferenceBundle, Image.Image]] = st.session_state.setdefault(
+            "prediction_cache", {}
+        )
+        key = prediction_cache_key(file_id, mode, metadata)
+        if key not in cache:
+            cache[key] = run_prediction_with_progress(input_image, mode, metadata)
 
-        st.session_state["prediction_result"] = bundle
-        st.session_state["gradcam_image"] = gradcam_img
+        st.session_state["prediction_result"], st.session_state["gradcam_image"] = cache[key]
 
     bundle: Optional[InferenceBundle] = st.session_state.get("prediction_result")
     gradcam_img: Optional[Image.Image] = st.session_state.get("gradcam_image")
 
     if bundle is None or gradcam_img is None:
-        render_preview_state(
-            image=input_image,
-            filename=uploaded_file.name,
-            mode=mode,
-            metadata=metadata,
-        )
+        render_preview_state(image=input_image, filename=uploaded_file.name, mode=mode, metadata=metadata)
         return
 
-    # 4 Bagian Output Berurutan setelah Prediksi diklik
-    render_image_and_gradcam_row(input_image=input_image, gradcam_image=gradcam_img)
-    render_primary_model_row(bundle=bundle)
-    if bundle.primary.top1 is not None:
-        render_disease_info_row(top1_class_name=bundle.primary.top1.class_name)
-    render_comparison_models_row(comparisons=bundle.comparisons)
-
+    render_results(input_image=input_image, gradcam_image=gradcam_img, bundle=bundle)
 
 if __name__ == "__main__":
     main()

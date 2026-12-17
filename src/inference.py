@@ -6,7 +6,7 @@ import gc
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 from PIL import Image
@@ -28,6 +28,7 @@ from src.model_registry import (
     get_primary_model_key,
     load_model,
     load_s4_metadata_config,
+    load_s5_ensemble_config,
     should_cache_model,
 )
 
@@ -80,9 +81,20 @@ def _derive_seed(*parts: str) -> int:
     return int.from_bytes(digest[:4], byteorder="big", signed=False)
 
 
-def preprocess_image(image: Image.Image, normalize_imagenet: bool = True) -> np.ndarray:
-    """Preprocessing citra sesuai notebook S1–S4 (Resize 256x256, ToTensor, opsional Normalize)."""
-    rgb_img = image.convert("RGB").resize(IMAGE_SIZE, Image.Resampling.BILINEAR)
+def preprocess_image(
+    image: Image.Image,
+    normalize_imagenet: bool = True,
+    image_size: int = IMAGE_SIZE[0],
+    pre_resize: int = 0,
+) -> np.ndarray:
+    """Preprocessing citra sesuai notebook S1–S5 (Resize persegi, ToTensor, opsional Normalize).
+
+    pre_resize > 0: resize ke sisi itu dulu (cache PNG 256 px di notebook S5), baru ke image_size.
+    """
+    rgb_img = image.convert("RGB")
+    if pre_resize and pre_resize != image_size:
+        rgb_img = rgb_img.resize((pre_resize, pre_resize), Image.Resampling.BILINEAR)
+    rgb_img = rgb_img.resize((image_size, image_size), Image.Resampling.BILINEAR)
     arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
     if normalize_imagenet:
         mean = np.asarray(IMAGENET_MEAN, dtype=np.float32)
@@ -93,7 +105,7 @@ def preprocess_image(image: Image.Image, normalize_imagenet: bool = True) -> np.
 
 
 def encode_metadata(metadata: Optional[Dict[str, Any]]) -> np.ndarray:
-    """Mengubah metadata varietas & umur menjadi vektor 12-dim sesuai S4b_fusi_effnet_resep_S3.ipynb.
+    """Mengubah metadata varietas & umur menjadi vektor 12-dim sesuai S4d_swin_30epoch.ipynb.
 
     Urutan fitur: [10 one-hot varietas terurut alfabetis, z-score age, missing_flag].
     """
@@ -191,32 +203,90 @@ def _predict_real_probabilities(
     image: Image.Image,
     metadata: Optional[Dict[str, Any]],
 ) -> np.ndarray:
-    """Menjalankan inferensi model asli PyTorch (S1–S4) atau Joblib (S5)."""
+    """Menjalankan inferensi model asli PyTorch (S1–S4 dan base model S5)."""
     if spec.model_type == "pytorch":
         import torch
 
-        x_np = preprocess_image(image, normalize_imagenet=spec.normalize_imagenet)
+        x_np = preprocess_image(
+            image,
+            normalize_imagenet=spec.normalize_imagenet,
+            image_size=spec.image_size,
+            pre_resize=spec.pre_resize,
+        )
         x_tensor = torch.from_numpy(x_np)
 
         with torch.no_grad():
-            if spec.key == "S4":
-                m_np = encode_metadata(metadata)
-                m_tensor = torch.from_numpy(m_np).unsqueeze(0)
-                logits = model_obj(x_tensor, m_tensor)
+            if spec.key == "S4" or spec.takes_metadata:
+                m_tensor = torch.from_numpy(encode_metadata(metadata)).unsqueeze(0)
+                run = lambda x: model_obj(x, m_tensor)  # noqa: E731
             else:
-                logits = model_obj(x_tensor)
-            probs = torch.softmax(logits, dim=1).squeeze(0).cpu().numpy().astype(np.float64)
+                run = model_obj
+            probs_t = torch.softmax(run(x_tensor), dim=1)
+            if spec.tta_flip:
+                # TTA flip horizontal seperti predict_tta di notebook S5 (Swin-T)
+                probs_t = (probs_t + torch.softmax(run(torch.flip(x_tensor, [3])), dim=1)) / 2
+            probs = probs_t.squeeze(0).cpu().numpy().astype(np.float64)
 
         probs = np.clip(probs, 0.0, 1.0)
         return probs / probs.sum()
 
-    # TODO: PLUG REAL MODEL HERE saat S5 (s5_meta.joblib) tersedia
-    # Gabungkan probabilitas base models (S1–S4) + fitur metadata lalu panggil
-    # model_obj.predict_proba(meta_features)[0].
     raise NotImplementedError(
-        f"Inferensi model joblib untuk {spec.display_name} belum terhubung. "
-        "Lengkapi pipeline meta-learner saat file s5_meta.joblib tersedia."
+        f"Inferensi untuk tipe model '{spec.model_type}' ({spec.display_name}) belum didukung."
     )
+
+
+def soft_vote(
+    member_probs: Dict[str, np.ndarray],
+    weights: Dict[str, float],
+) -> np.ndarray:
+    """Soft voting: rata-rata berbobot distribusi probabilitas softmax para anggota."""
+    if not member_probs:
+        raise ValueError("Soft voting membutuhkan minimal satu anggota.")
+    w = np.array([weights.get(key, 1.0) for key in member_probs], dtype=np.float64)
+    if w.sum() <= 0:
+        w = np.ones_like(w)
+    stacked = np.stack([member_probs[key] for key in member_probs], axis=0)
+    probs = (w[:, None] * stacked).sum(axis=0) / w.sum()
+    return probs / probs.sum()
+
+
+def _probs_from_result(result: ModelPredictionResult) -> np.ndarray:
+    return np.array([result.all_probabilities[name] for name in CLASS_NAMES], dtype=np.float64)
+
+
+def _predict_ensemble(
+    spec: ModelSpec,
+    image: Image.Image,
+    metadata: Optional[Dict[str, Any]],
+    top_k: int,
+    use_dummy: bool,
+    image_signature: str,
+    member_results: Optional[Dict[str, ModelPredictionResult]] = None,
+) -> ModelPredictionResult:
+    """Prediksi S5 via soft voting atas empat base model S5 berbobot asli.
+
+    Hanya anggota yang memakai bobot asli yang divoting; anggota Dummy diabaikan agar
+    tidak mencemari ensemble. Jika tidak ada satu pun anggota asli, S5 jatuh ke Dummy.
+    """
+    cfg = load_s5_ensemble_config()
+    member_results = dict(member_results or {})
+
+    real_probs: Dict[str, np.ndarray] = {}
+    for key in cfg["members"]:
+        result = member_results.get(key)
+        if result is None:
+            result = predict_single_model(
+                key, image, metadata, top_k=1, use_dummy=use_dummy, image_signature=image_signature
+            )
+        if result.available and not result.is_dummy:
+            real_probs[key] = _probs_from_result(result)
+
+    if not real_probs:
+        probs = _predict_dummy_probabilities(spec, image_signature, metadata)
+        return _format_prediction_result(spec=spec, probs=probs, top_k=top_k, is_dummy=True)
+
+    probs = soft_vote(real_probs, cfg["weights"])
+    return _format_prediction_result(spec=spec, probs=probs, top_k=top_k, is_dummy=False)
 
 
 def _format_prediction_result(
@@ -254,8 +324,13 @@ def predict_single_model(
     top_k: int = 3,
     use_dummy: bool = USE_DUMMY_MODEL,
     image_signature: Optional[str] = None,
+    member_results: Optional[Dict[str, ModelPredictionResult]] = None,
 ) -> ModelPredictionResult:
-    """Menjalankan prediksi untuk satu skenario model."""
+    """Menjalankan prediksi untuk satu skenario model.
+
+    member_results (opsional, khusus ensemble): hasil anggota yang sudah dihitung agar
+    tidak menjalankan ulang model yang sama.
+    """
     spec = get_model_spec(model_key)
 
     if spec.requires_metadata and metadata is None:
@@ -268,6 +343,17 @@ def predict_single_model(
             unavailable_reason="Membutuhkan mode Citra + metadata",
         )
 
+    if spec.is_ensemble:
+        return _predict_ensemble(
+            spec,
+            image,
+            metadata,
+            top_k=top_k,
+            use_dummy=use_dummy,
+            image_signature=image_signature or compute_image_signature(image),
+            member_results=member_results,
+        )
+
     model_obj = load_model(model_key, use_dummy=use_dummy)
     is_dummy_runtime = use_dummy or isinstance(model_obj, DummyModelHandle)
 
@@ -278,10 +364,10 @@ def predict_single_model(
         else:
             probs = _predict_real_probabilities(model_obj, spec, image, metadata)
     finally:
-        # Bebaskan RAM segera untuk model besar (S1/S2) agar aman di Streamlit Cloud (~1 GB RAM)
+        # Lepas referensi model besar (S1/S2) segera agar RAM aman di Streamlit Cloud (~1 GB);
+        # gc.collect() penuh cukup sekali di akhir pipeline (lihat run_inference_pipeline).
         if not should_cache_model(model_key):
             del model_obj
-            gc.collect()
 
     return _format_prediction_result(
         spec=spec,
@@ -291,16 +377,28 @@ def predict_single_model(
     )
 
 
+def prediction_cache_key(
+    file_id: str, mode: str, metadata: Optional[Dict[str, Any]]
+) -> tuple:
+    """Kunci cache hasil prediksi per sesi: foto + mode + metadata (urutan kunci tidak berpengaruh)."""
+    meta = tuple(sorted(metadata.items())) if metadata else None
+    return (file_id, mode, meta)
+
+
 def run_inference_pipeline(
     image: Image.Image,
     mode: str,
     metadata: Optional[Dict[str, Any]] = None,
     use_dummy: bool = USE_DUMMY_MODEL,
+    on_progress: Optional[Callable[[str, str], None]] = None,
 ) -> InferenceBundle:
     """Menjalankan inferensi penuh: Model Utama (Top-3) & Model Pembanding (Top-1).
 
     Jika mode == 'Citra', metadata secara tegas diabaikan (diset None).
+    on_progress(model_key, status) dipanggil dengan status "start", lalu "done" atau
+    "skip" (model tidak bisa jalan, mis. butuh metadata) — untuk tampilan progres.
     """
+    notify = on_progress or (lambda _key, _status: None)
     effective_metadata: Optional[Dict[str, Any]] = (
         None if mode == MODE_IMAGE_ONLY else metadata
     )
@@ -309,26 +407,30 @@ def run_inference_pipeline(
     primary_key = get_primary_model_key(mode)
     comparison_keys = get_comparison_model_keys(primary_key)
 
-    primary_result = predict_single_model(
-        model_key=primary_key,
-        image=image,
-        metadata=effective_metadata,
-        top_k=3,
-        use_dummy=use_dummy,
-        image_signature=image_sig,
-    )
+    # Hitung model non-ensemble terlebih dahulu (probabilitas lengkap tersimpan di
+    # all_probabilities), lalu ensemble memakai ulang hasil tersebut.
+    ordered_keys = [primary_key, *comparison_keys]
+    ordered_keys.sort(key=lambda k: get_model_spec(k).is_ensemble)
 
-    comparison_results = [
-        predict_single_model(
-            model_key=comp_key,
+    results: Dict[str, ModelPredictionResult] = {}
+    for key in ordered_keys:
+        notify(key, "start")
+        results[key] = predict_single_model(
+            model_key=key,
             image=image,
             metadata=effective_metadata,
-            top_k=1,
+            top_k=3 if key == primary_key else 1,
             use_dummy=use_dummy,
             image_signature=image_sig,
+            member_results=results,
         )
-        for comp_key in comparison_keys
-    ]
+        notify(key, "done" if results[key].available else "skip")
+
+    if any(not should_cache_model(k) for k in ordered_keys if not get_model_spec(k).is_ensemble):
+        gc.collect()
+
+    primary_result = results[primary_key]
+    comparison_results = [results[key] for key in comparison_keys]
 
     return InferenceBundle(
         mode=mode,
