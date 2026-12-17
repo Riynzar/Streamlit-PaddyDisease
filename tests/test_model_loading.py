@@ -111,3 +111,106 @@ def test_s4_is_swin_t_concat_checkpoint_at_224():
     with torch.no_grad():
         out = model(torch.zeros(1, 3, 224, 224), torch.zeros(1, 12))
     assert tuple(out.shape) == (1, 10)
+
+
+S5_MEMBERS = ["S5-resnet50_image", "S5-effb0_concat", "S5-effb0_gated", "S5-swint_concat"]
+
+
+def test_s5_uses_its_own_four_base_models_without_lgbm():
+    # S5 dilatih ulang di s5_ensemble_pretrained.ipynb: 4 base model deep learning sendiri
+    # (LightGBM tidak disimpan sebagai model, jadi tidak ikut di app)
+    from src.model_registry import MODEL_REGISTRY, load_s5_ensemble_config
+
+    cfg = load_s5_ensemble_config()
+    assert cfg["members"] == S5_MEMBERS
+    assert cfg["weights"] == {k: 1.0 for k in S5_MEMBERS}
+    for key in S5_MEMBERS:
+        assert key not in MODEL_REGISTRY  # bukan skenario tersendiri di tabel perbandingan
+        assert get_model_spec(key).weight_filename == f"s5_{key.split('-', 1)[1]}.pt"
+
+
+def _notebook_reference(key, sd):
+    """Fusion / SwinFusion persis seperti sel 9 s5_ensemble_pretrained.ipynb (dengan init acak)."""
+    import torch.nn as nn
+    from torchvision import models
+
+    name = key.split("-", 1)[1]
+    backbone, fusion = name.split("_")[0], name.split("_")[1]
+    if backbone == "swint":
+        return SwinFusion(fusion="concat", n_meta=12, n_cls=10, pretrained=False)
+
+    class Fusion(nn.Module):
+        def __init__(self):
+            super().__init__()
+            if backbone == "resnet50":
+                m = models.resnet50(weights=None); D = m.fc.in_features; m.fc = nn.Identity(); self.img = m
+            else:
+                m = models.efficientnet_b0(weights=None); D = 1280
+                self.img = nn.Sequential(m.features, m.avgpool, nn.Flatten(1))
+            self.fusion = "none" if fusion == "image" else fusion
+            self.drop = nn.Dropout(0.2)
+            if self.fusion == "none":
+                self.fc = nn.Linear(D, 10)
+            else:
+                self.meta_mlp = nn.Sequential(nn.Linear(12, 64), nn.ReLU(), nn.Dropout(0.1), nn.Linear(64, 64), nn.ReLU())
+                if self.fusion == "concat":
+                    self.fc = nn.Linear(D + 64, 10)
+                else:
+                    self.meta_proj = nn.Linear(64, D)
+                    self.gate = nn.Sequential(nn.Linear(D + 64, D), nn.Sigmoid())
+                    self.fc = nn.Linear(D, 10)
+
+        def forward(self, x, m):
+            f = self.drop(self.img(x))
+            if self.fusion == "none":
+                return self.fc(f)
+            mm = self.meta_mlp(m)
+            if self.fusion == "concat":
+                return self.fc(torch.cat([f, mm], 1))
+            g = self.gate(torch.cat([f, mm], 1))
+            return self.fc(g * f + (1 - g) * self.meta_proj(mm))
+
+    return Fusion()
+
+
+@pytest.mark.parametrize("key", S5_MEMBERS)
+def test_s5_member_loads_and_matches_notebook_architecture(key):
+    spec = get_model_spec(key)
+    if not spec.weight_path.exists():
+        pytest.skip(f"bobot {spec.weight_filename} tidak tersedia")
+    fast = _load_real_pytorch_model(spec)
+    assert all(t.device.type == "cpu" for t in [*fast.parameters(), *fast.buffers()])
+    sd = torch.load(spec.weight_path, map_location="cpu", weights_only=True)
+    ref = _notebook_reference(key, sd)
+    ref.load_state_dict(sd)  # strict: nama & bentuk tensor harus identik dengan notebook
+    ref.eval()
+    size = spec.image_size
+    x = torch.randn(1, 3, size, size, generator=torch.Generator().manual_seed(0))
+    m = torch.from_numpy(encode_metadata({"variety": "ADT45", "age": 60})).unsqueeze(0)
+    with torch.no_grad():
+        torch.testing.assert_close(fast(x, m), ref(x, m), rtol=0, atol=0)
+
+
+def test_s5_swin_member_follows_notebook_preprocessing():
+    # Swin S5: cache 256 px lalu Resize 224, dan TTA flip horizontal saat prediksi
+    spec = get_model_spec("S5-swint_concat")
+    assert (spec.image_size, spec.pre_resize, spec.tta_flip) == (224, 256, True)
+    img = Image.fromarray(np.random.default_rng(1).integers(0, 255, (480, 640, 3), dtype=np.uint8))
+    got = preprocess_image(img, normalize_imagenet=False, image_size=224, pre_resize=256)
+    want = img.resize((256, 256), Image.Resampling.BILINEAR).resize((224, 224), Image.Resampling.BILINEAR)
+    np.testing.assert_allclose(got[0].transpose(1, 2, 0), np.asarray(want, np.float32) / 255.0)
+
+
+def test_s5_prediction_is_mean_of_its_four_members():
+    from src.inference import predict_single_model
+
+    if not all(get_model_spec(k).weight_path.exists() for k in S5_MEMBERS):
+        pytest.skip("bobot S5 tidak tersedia")
+    img = Image.fromarray(np.random.default_rng(2).integers(0, 255, (300, 300, 3), dtype=np.uint8))
+    meta = {"variety": "ADT45", "age": 60}
+    members = {k: predict_single_model(k, img, meta, top_k=10, use_dummy=False) for k in S5_MEMBERS}
+    assert all(r.available and not r.is_dummy for r in members.values())
+    s5 = predict_single_model("S5", img, meta, top_k=3, use_dummy=False, member_results=members)
+    assert not s5.is_dummy
+    for cls, p in s5.all_probabilities.items():
+        assert p == pytest.approx(np.mean([r.all_probabilities[cls] for r in members.values()]), abs=1e-9)

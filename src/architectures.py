@@ -175,3 +175,54 @@ class SwinFusion(nn.Module):
         feats = self.enc(x)
         z = torch.cat([self.img_proj(feats), self.meta_mlp(meta)], dim=1)
         return self.head(z)
+
+
+class S5Fusion(nn.Module):
+    """S5 — base model CNN (identik dengan kelas Fusion di s5_ensemble_pretrained.ipynb).
+
+    Backbone ResNet-50 atau EfficientNet-B0 disimpan di ``self.img``; fusion "none" (citra saja),
+    "concat", atau "gated" dengan metadata 12 dimensi. Input citra 3 x 256 x 256 (normalisasi ImageNet).
+    """
+
+    def __init__(self, backbone: str, fusion: str, n_meta: int = 12, n_cls: int = 10) -> None:
+        super().__init__()
+        if backbone == "resnet50":
+            base = models.resnet50(weights=None)
+            dim = base.fc.in_features
+            base.fc = nn.Identity()
+            self.img = base
+        elif backbone == "effb0":
+            base = models.efficientnet_b0(weights=None)
+            dim = 1280
+            self.img = nn.Sequential(base.features, base.avgpool, nn.Flatten(1))
+        else:
+            raise ValueError(f"Backbone S5 tidak dikenal: {backbone}")
+
+        self.fusion = fusion
+        self.drop = nn.Dropout(0.2)
+        if fusion == "none":
+            self.fc = nn.Linear(dim, n_cls)
+        else:
+            self.meta_mlp = nn.Sequential(
+                nn.Linear(n_meta, 64), nn.ReLU(), nn.Dropout(0.1), nn.Linear(64, 64), nn.ReLU()
+            )
+            if fusion == "concat":
+                self.fc = nn.Linear(dim + 64, n_cls)
+            elif fusion == "gated":
+                self.meta_proj = nn.Linear(64, dim)
+                self.gate = nn.Sequential(nn.Linear(dim + 64, dim), nn.Sigmoid())
+                self.fc = nn.Linear(dim, n_cls)
+            else:
+                raise ValueError(f"Mode fusion tidak dikenal: {fusion}")
+        self.last_gate = None
+
+    def forward(self, x: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
+        feat = self.drop(self.img(x))
+        if self.fusion == "none":
+            return self.fc(feat)
+        meta_emb = self.meta_mlp(meta)
+        if self.fusion == "concat":
+            return self.fc(torch.cat([feat, meta_emb], dim=1))
+        gate = self.gate(torch.cat([feat, meta_emb], dim=1))
+        self.last_gate = gate.detach()
+        return self.fc(gate * feat + (1.0 - gate) * self.meta_proj(meta_emb))

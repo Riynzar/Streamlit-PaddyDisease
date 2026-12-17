@@ -18,7 +18,7 @@ Aplikasi web berbasis **Streamlit** untuk mengklasifikasikan **10 kelas penyakit
 
 - **2 Mode Prediksi Modular (Sidebar Kiri):**
   - **`Citra`**: inferensi berbasis gambar daun saja; input *Varietas* dan *Umur tanaman* otomatis dinonaktifkan (`disabled`) dan tidak dikirim ke pipeline inferensi. Model Utama aktif: **S3 — EfficientNet-B0**.
-  - **`Citra + metadata`**: menggabungkan citra dengan metadata **Varietas** (10 varietas Paddy Doctor) dan **Umur tanaman** (`45–82` hari). Model Utama: **S5 — Ensemble Heterogen** (*soft voting* rata-rata berbobot probabilitas S1–S4; bobot diatur di `models/model_manifest.json` kunci `s5`).
+  - **`Citra + metadata`**: menggabungkan citra dengan metadata **Varietas** (10 varietas Paddy Doctor) dan **Umur tanaman** (`45–82` hari). Model Utama: **S5 — Ensemble Heterogen** (*soft voting* rata-rata probabilitas empat base model S5: ResNet-50, EfficientNet-B0 concat & gated, Swin-T concat; anggota & bobot di `models/model_manifest.json` kunci `s5`).
 - **Visualisasi Grad-CAM:** menampilkan citra asli berdampingan dengan peta fokus (*heatmap* JET) dari layer konvolusi terakhir model CNN aktif.
 - **Top-3 Prediksi Model Utama:** menampilkan probabilitas Top-1 paling menonjol diikuti Top-2 & Top-3 sebagai pembanding.
 - **Kotak Informasi Penyakit:** deskripsi singkat, gejala khas, dan saran penanganan awal untuk kelas Top-1 (seluruh 10 kelas).
@@ -55,6 +55,7 @@ Streamlit-PaddyDisease/
 │   ├── s2_best.pt                  # Bobot PyTorch S2 — ResNet-50 (Git LFS, 90.0 MiB)
 │   ├── s3_best.pt                  # Bobot PyTorch S3 — EfficientNet-B0 (Git LFS, 15.6 MiB)
 │   ├── s4_swint_concat.pt          # Bobot PyTorch S4 — Swin-T + Fusi Multimodal Concat, 224 px (Git LFS, 106 MiB)
+│   ├── s5_*.pt                     # Empat base model S5 (resnet50_image, effb0_concat, effb0_gated, swint_concat; Git LFS)
 ├── notebooks/
 │   ├── README.md                   # Keterangan notebook referensi eksperimen
 │   ├── baseline.ipynb              # Eksperimen baseline CNN mentah
@@ -110,7 +111,7 @@ pip install -r requirements.txt
 > **Catatan GPU (Opsional):** Untuk inferensi di web app, `torch` CPU sudah sangat cepat (~35–133 ms/gambar). Jika ingin melatih model secara lokal dengan GPU NVIDIA CUDA, instal PyTorch sesuai versi CUDA Anda dari [pytorch.org](https://pytorch.org/get-started/locally/).
 
 ### 3. Bobot Model untuk Deploy (`models/`)
-- Seluruh file bobot (`s1_best.pt`, `s2_best.pt`, `s3_best.pt`, `s4_swint_concat.pt`) dikelola otomatis melalui **Git LFS** (`.gitattributes`), sehingga semuanya siap langsung di-deploy bersama `models/model_manifest.json` tanpa kena batas ukuran file 100 MB.
+- Seluruh file bobot (`s1_best.pt`, `s2_best.pt`, `s3_best.pt`, `s4_swint_concat.pt`, `s5_*.pt`) dikelola otomatis melalui **Git LFS** (`.gitattributes`), sehingga semuanya siap langsung di-deploy bersama `models/model_manifest.json` tanpa kena batas ukuran file 100 MB.
 - Jika suatu bobot belum ada di `models/`, aplikasi tetap berjalan lancar tanpa error (otomatis fallback ke mode *Dummy* hanya untuk skenario tersebut).
 - Untuk melatih ulang & mengekspor bobot S2–S4 di Google Colab (GPU L4), jalankan [notebooks/Colab_Train_Export_S2_to_S4.ipynb](notebooks/Colab_Train_Export_S2_to_S4.ipynb).
 
@@ -175,4 +176,4 @@ Buka di browser: `http://localhost:8501`
 | **S2** | ResNet-50 | `models/s2_best.pt` | Tidak | Model Pembanding (Citra) |
 | **S3** | EfficientNet-B0 | `models/s3_best.pt` | Tidak | Model Utama mode `Citra` & sumber Grad-CAM |
 | **S4** | Fusi Multimodal Swin-T (concat) | `models/s4_swint_concat.pt` | Ya | Model Utama mode `Citra + metadata` (selama S5 belum ada) |
-| **S5** | Ensemble Heterogen | — (soft voting S1–S4, `model_manifest.json` → `s5`) | Ya | Model Utama mode `Citra + metadata` |
+| **S5** | Ensemble Heterogen | `models/s5_*.pt` (soft voting 4 base model, `model_manifest.json` → `s5`) | Ya | Model Utama mode `Citra + metadata` |

@@ -38,6 +38,11 @@ class ModelSpec:
     supports_gradcam: bool = False
     keep_cached: bool = True
     image_size: int = 256  # sisi input persegi (S4 Swin-T memakai 224)
+    pre_resize: int = 0  # >0: resize ke sisi ini dulu sebelum image_size (cache 256 px notebook S5)
+    tta_flip: bool = False  # rata-rata prediksi citra asli dan citra di-flip horizontal
+    takes_metadata: bool = False  # forward(x, meta) walau metadata tidak wajib (anggota S5)
+    backbone: str = ""  # khusus anggota S5: "resnet50" | "effb0" | "swint"
+    fusion: str = ""  # khusus anggota S5: "none" | "concat" | "gated"
     # Khusus model_type="ensemble": kunci model anggota default (bisa di-override via manifest)
     ensemble_members: Tuple[str, ...] = ()
 
@@ -126,19 +131,56 @@ MODEL_REGISTRY: Dict[str, ModelSpec] = {
         requires_metadata=True,
         model_type="ensemble",
         description=(
-            "Ensemble heterogen soft voting: rata-rata berbobot probabilitas softmax "
-            "S1–S4 (Model Utama Multimodal)."
+            "Soft voting: rata-rata probabilitas softmax empat base model S5 "
+            "(ResNet-50, EfficientNet-B0 concat & gated, Swin-T concat); LightGBM tidak disertakan."
         ),
         normalize_imagenet=True,
         supports_gradcam=False,
         keep_cached=True,
-        ensemble_members=("S1", "S2", "S3", "S4"),
+        ensemble_members=(
+            "S5-resnet50_image",
+            "S5-effb0_concat",
+            "S5-effb0_gated",
+            "S5-swint_concat",
+        ),
     ),
+}
+
+
+def _s5_member(name: str, backbone: str, fusion: str, description: str, **kwargs: Any) -> ModelSpec:
+    return ModelSpec(
+        key=f"S5-{name}",
+        name=description,
+        weight_filename=f"s5_{name}.pt",
+        requires_metadata=fusion != "none",
+        model_type="pytorch",
+        description=f"Base model S5 (s5_ensemble_pretrained.ipynb): {description}.",
+        takes_metadata=True,
+        backbone=backbone,
+        fusion=fusion,
+        **kwargs,
+    )
+
+
+# Base model khusus S5, dilatih ulang di s5_ensemble_pretrained.ipynb pada split yang sama.
+# Tidak masuk MODEL_REGISTRY supaya tidak tampil sebagai skenario di tabel perbandingan.
+# ResNet-50 (90 MB) tidak ditahan di RAM, sama seperti S2.
+S5_MEMBER_SPECS: Dict[str, ModelSpec] = {
+    spec.key: spec
+    for spec in (
+        _s5_member("resnet50_image", "resnet50", "none", "ResNet-50 citra saja", keep_cached=False),
+        _s5_member("effb0_concat", "effb0", "concat", "EfficientNet-B0 + metadata (concat)"),
+        _s5_member("effb0_gated", "effb0", "gated", "EfficientNet-B0 + metadata (gated)"),
+        _s5_member(
+            "swint_concat", "swint", "concat", "Swin-T + metadata (concat)",
+            image_size=224, pre_resize=256, tta_flip=True,
+        ),
+    )
 }
 
 # Model Utama default berdasarkan Mode Prediksi
 # - Mode "Citra": sementara memakai S2 (ResNet-50)
-# - Mode "Citra + metadata": S5 (soft voting S1–S4; fallback ke S4 bila tidak ada anggota berbobot asli)
+# - Mode "Citra + metadata": S5 (soft voting 4 base model S5; fallback ke S4 bila tidak ada bobotnya)
 DEFAULT_PRIMARY_MODEL: Dict[str, str] = {
     MODE_IMAGE_ONLY: "S3",
     MODE_IMAGE_METADATA: "S5",
@@ -149,10 +191,12 @@ GRADCAM_MODEL_KEY: str = "S3"
 
 
 def get_model_spec(model_key: str) -> ModelSpec:
-    """Mengambil spesifikasi skenario berdasarkan kunci (mis. 'S3')."""
-    if model_key not in MODEL_REGISTRY:
-        raise KeyError(f"Skenario model '{model_key}' tidak ditemukan di MODEL_REGISTRY.")
-    return MODEL_REGISTRY[model_key]
+    """Mengambil spesifikasi skenario (mis. 'S3') atau anggota S5 (mis. 'S5-effb0_gated')."""
+    if model_key in MODEL_REGISTRY:
+        return MODEL_REGISTRY[model_key]
+    if model_key in S5_MEMBER_SPECS:
+        return S5_MEMBER_SPECS[model_key]
+    raise KeyError(f"Skenario model '{model_key}' tidak ditemukan di MODEL_REGISTRY.")
 
 
 def get_primary_model_key(mode: str) -> str:
@@ -209,8 +253,8 @@ def load_s5_ensemble_config() -> Dict[str, Any]:
     """Membaca konfigurasi soft voting S5 dari model_manifest.json (kunci "s5").
 
     Format opsional di manifest:
-        "s5": {"members": ["S1", "S2", "S3", "S4"],
-               "weights": {"S1": 1.0, "S2": 1.0, "S3": 1.0, "S4": 1.0}}
+        "s5": {"members": ["S5-resnet50_image", "S5-effb0_concat", ...],
+               "weights": {"S5-resnet50_image": 1.0, ...}}
     Bobot tidak harus berjumlah 1 (dinormalisasi saat inferensi). Default: bobot sama rata.
     """
     spec = MODEL_REGISTRY["S5"]
@@ -229,7 +273,8 @@ def load_s5_ensemble_config() -> Dict[str, Any]:
 
     members = [
         key for key in members
-        if key in MODEL_REGISTRY and not MODEL_REGISTRY[key].is_ensemble
+        if key in S5_MEMBER_SPECS
+        or (key in MODEL_REGISTRY and not MODEL_REGISTRY[key].is_ensemble)
     ]
     return {
         "members": members,
@@ -238,7 +283,7 @@ def load_s5_ensemble_config() -> Dict[str, Any]:
 
 
 def _load_real_pytorch_model(spec: ModelSpec) -> Any:
-    """Memuat bobot PyTorch (.pt) pada CPU menggunakan arsitektur persis notebook S1–S4."""
+    """Memuat bobot PyTorch (.pt) pada CPU menggunakan arsitektur persis notebook S1–S5."""
     import torch
 
     # mmap: tensor dibaca langsung dari file (tanpa salinan penuh di RAM, jauh lebih cepat)
@@ -265,12 +310,18 @@ def _build_architecture(spec: ModelSpec, state_dict: Dict[str, Any], num_classes
     """Membangun arsitektur kosong sesuai skenario (dipanggil di dalam konteks device meta)."""
     from src.architectures import (
         EffFusion,
+        S5Fusion,
         SwinFusion,
         build_s1_cnn,
         build_s2_resnet50,
         build_s3_efficientnet_b0,
     )
 
+    if spec.key in S5_MEMBER_SPECS:
+        n_meta = len(VARIETIES) + 2
+        if spec.backbone == "swint":
+            return SwinFusion(fusion=spec.fusion, n_meta=n_meta, n_cls=num_classes, pretrained=False)
+        return S5Fusion(backbone=spec.backbone, fusion=spec.fusion, n_meta=n_meta, n_cls=num_classes)
     if spec.key == "S1":
         model = build_s1_cnn(num_classes=num_classes)
     elif spec.key == "S2":
@@ -382,7 +433,7 @@ def _warmup(use_dummy: bool) -> None:
     (impor torch + torchvision + bangun semua model).
     """
     try:
-        for key, spec in MODEL_REGISTRY.items():
+        for key, spec in [*MODEL_REGISTRY.items(), *S5_MEMBER_SPECS.items()]:
             if spec.is_ensemble:
                 continue
             model = load_model(key, use_dummy=use_dummy)

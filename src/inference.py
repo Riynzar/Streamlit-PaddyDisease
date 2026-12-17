@@ -85,9 +85,16 @@ def preprocess_image(
     image: Image.Image,
     normalize_imagenet: bool = True,
     image_size: int = IMAGE_SIZE[0],
+    pre_resize: int = 0,
 ) -> np.ndarray:
-    """Preprocessing citra sesuai notebook S1–S4 (Resize persegi, ToTensor, opsional Normalize)."""
-    rgb_img = image.convert("RGB").resize((image_size, image_size), Image.Resampling.BILINEAR)
+    """Preprocessing citra sesuai notebook S1–S5 (Resize persegi, ToTensor, opsional Normalize).
+
+    pre_resize > 0: resize ke sisi itu dulu (cache PNG 256 px di notebook S5), baru ke image_size.
+    """
+    rgb_img = image.convert("RGB")
+    if pre_resize and pre_resize != image_size:
+        rgb_img = rgb_img.resize((pre_resize, pre_resize), Image.Resampling.BILINEAR)
+    rgb_img = rgb_img.resize((image_size, image_size), Image.Resampling.BILINEAR)
     arr = np.asarray(rgb_img, dtype=np.float32) / 255.0
     if normalize_imagenet:
         mean = np.asarray(IMAGENET_MEAN, dtype=np.float32)
@@ -196,23 +203,29 @@ def _predict_real_probabilities(
     image: Image.Image,
     metadata: Optional[Dict[str, Any]],
 ) -> np.ndarray:
-    """Menjalankan inferensi model asli PyTorch (S1–S4) atau Joblib (S5)."""
+    """Menjalankan inferensi model asli PyTorch (S1–S4 dan base model S5)."""
     if spec.model_type == "pytorch":
         import torch
 
         x_np = preprocess_image(
-            image, normalize_imagenet=spec.normalize_imagenet, image_size=spec.image_size
+            image,
+            normalize_imagenet=spec.normalize_imagenet,
+            image_size=spec.image_size,
+            pre_resize=spec.pre_resize,
         )
         x_tensor = torch.from_numpy(x_np)
 
         with torch.no_grad():
-            if spec.key == "S4":
-                m_np = encode_metadata(metadata)
-                m_tensor = torch.from_numpy(m_np).unsqueeze(0)
-                logits = model_obj(x_tensor, m_tensor)
+            if spec.key == "S4" or spec.takes_metadata:
+                m_tensor = torch.from_numpy(encode_metadata(metadata)).unsqueeze(0)
+                run = lambda x: model_obj(x, m_tensor)  # noqa: E731
             else:
-                logits = model_obj(x_tensor)
-            probs = torch.softmax(logits, dim=1).squeeze(0).cpu().numpy().astype(np.float64)
+                run = model_obj
+            probs_t = torch.softmax(run(x_tensor), dim=1)
+            if spec.tta_flip:
+                # TTA flip horizontal seperti predict_tta di notebook S5 (Swin-T)
+                probs_t = (probs_t + torch.softmax(run(torch.flip(x_tensor, [3])), dim=1)) / 2
+            probs = probs_t.squeeze(0).cpu().numpy().astype(np.float64)
 
         probs = np.clip(probs, 0.0, 1.0)
         return probs / probs.sum()
@@ -250,7 +263,7 @@ def _predict_ensemble(
     image_signature: str,
     member_results: Optional[Dict[str, ModelPredictionResult]] = None,
 ) -> ModelPredictionResult:
-    """Prediksi S5 via soft voting atas anggota berbobot asli (S1–S4).
+    """Prediksi S5 via soft voting atas empat base model S5 berbobot asli.
 
     Hanya anggota yang memakai bobot asli yang divoting; anggota Dummy diabaikan agar
     tidak mencemari ensemble. Jika tidak ada satu pun anggota asli, S5 jatuh ke Dummy.

@@ -33,16 +33,16 @@
   "s5": {
     "method": "soft_voting",
     "members": [
-      "S1",
-      "S2",
-      "S3",
-      "S4"
+      "S5-resnet50_image",
+      "S5-effb0_concat",
+      "S5-effb0_gated",
+      "S5-swint_concat"
     ],
     "weights": {
-      "S1": 1.0,
-      "S2": 1.0,
-      "S3": 1.0,
-      "S4": 1.0
+      "S5-resnet50_image": 1.0,
+      "S5-effb0_concat": 1.0,
+      "S5-effb0_gated": 1.0,
+      "S5-swint_concat": 1.0
     }
   }
 }
